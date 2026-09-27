@@ -1,0 +1,27 @@
+node_modules/
+build/
+dist/
+coverage/
+playwright-report/
+test-results/
+.DS_Store
+*.log
+.env
+# Root build artifacts (the Android APK copied up from android/app/build)
+briklet-debug.apk
+
+# Nested git repo — brikleeet-new keeps its own history and remote
+brikleeet-new/
+
+# macOS local venv + PyInstaller outputs
+macos/.venv/
+macos/build/
+macos/dist/
+
+# Android / Gradle build outputs
+android/.gradle/
+android/app/build/
+
+# Root distributable packages (rebuilt on demand)
+*.zip
+*.ipa

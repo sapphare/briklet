@@ -1,0 +1,571 @@
+import { useState, useMemo, useEffect } from 'react';
+import { useApp } from '../context/AppContext';
+import { useToast } from '../App';
+import { Button } from '../components/ui/button';
+import { 
+  Card, 
+  CardContent, 
+  CardDescription, 
+  CardFooter, 
+  CardHeader, 
+  CardTitle 
+} from '../components/ui/card';
+import { 
+  Select, 
+  SelectContent, 
+  SelectItem, 
+  SelectTrigger, 
+  SelectValue 
+} from '../components/ui/select';
+import { 
+  Brain, 
+  RotateCcw, 
+  CheckCircle2, 
+  XCircle, 
+  Info,
+  ChevronDown,
+  Clock,
+  BookOpen,
+  RotateCw,
+  Layers,
+  Filter,
+  Globe,
+  Settings2,
+  X,
+} from 'lucide-react';
+import { Badge } from '../components/ui/badge';
+import { resolveTranslation, parentWordKeys } from '../lib/vocab';
+import { Progress } from '../components/ui/progress';
+import { Label } from '../components/ui/label';
+import { Switch } from '../components/ui/switch';
+import { cn } from '../lib/utils';
+import { WordAnnotation, LearningStatus } from '../types';
+import { applySrs, isDue } from '../lib/srs';
+import { statusOrder } from '../lib/status';
+import { motion, AnimatePresence } from 'motion/react';
+import PageHeader from '../components/PageHeader';
+import PageLayout from '../components/PageLayout';
+
+// Review ladder excludes 'ignore' — the canonical statusOrder (status.ts) includes
+// it as a display bucket, so filter it here instead of duplicating the ladder.
+const reviewLadder = statusOrder.filter(s => s !== 'ignore');
+
+const getNextStatus = (status: LearningStatus, correct: boolean): LearningStatus => {
+  if (status === 'ignore') return 'ignore';
+  const idx = reviewLadder.indexOf(status);
+  if (correct) {
+    return idx >= reviewLadder.length - 1 ? status : reviewLadder[idx + 1];
+  }
+  return idx <= 0 ? status : reviewLadder[idx - 1];
+};
+
+interface ReviewViewProps {
+  autoStartKey?: number | null;
+  onReviewingChange?: (reviewing: boolean) => void;
+}
+
+export default function ReviewView({ autoStartKey, onReviewingChange }: ReviewViewProps) {
+  const { vocabulary, languages, saveWord, settings, updateSettings } = useApp();
+  const { addToast } = useToast();
+  const [isReviewing, setIsReviewing] = useState(false);
+  const [deck, setDeck] = useState<WordAnnotation[]>([]);
+  const [isFlipped, setIsFlipped] = useState(false);
+  const [sessionStats, setSessionStats] = useState({ correct: 0, incorrect: 0, leveledUp: 0 });
+  const [remainingIndices, setRemainingIndices] = useState<number[]>([]);
+
+  // Filter state
+  const [langFilter, setLangFilter] = useState<string>('all');
+  const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [limit, setLimit] = useState<string>('20');
+  const [dueOnly, setDueOnly] = useState(true);
+  const [showHow, setShowHow] = useState(false);
+
+  useEffect(() => {
+    onReviewingChange?.(isReviewing);
+    return () => onReviewingChange?.(false);
+  }, [isReviewing, onReviewingChange]);
+
+  const vocabList = useMemo(() => Object.values(vocabulary), [vocabulary]);
+
+  // Ignored words never enter the review flow (and never count as due) —
+  // they're ignored for a reason and the status filter has no Ignore option.
+  // Parent/lemma entries are excluded from the deck and Due Now when "hide
+  // parent words" is on — the lemma's forms are reviewed instead.
+  const dueNowCount = useMemo(() => {
+    const parents = settings.hideParentWords ? parentWordKeys(vocabulary) : null;
+    return vocabList.filter(w =>
+      w.status !== 'ignore' &&
+      isDue(w) &&
+      (!parents || !parents.has(`${w.word.toLowerCase()}_${w.language}`)),
+    ).length;
+  }, [vocabList, settings.hideParentWords, vocabulary]);
+
+  const startReview = () => {
+    const parents = settings.hideParentWords ? parentWordKeys(vocabulary) : null;
+    let filtered = vocabList.filter(item => {
+      if (item.status === 'ignore') return false;
+      if (dueOnly && !isDue(item)) return false;
+      if (parents?.has(`${item.word.toLowerCase()}_${item.language}`)) return false;
+      const matchesLang = langFilter === 'all' || item.language === langFilter;
+      const matchesStatus = statusFilter === 'all' || item.status === statusFilter;
+      return matchesLang && matchesStatus;
+    });
+
+    // Shuffle and limit
+    filtered = filtered.sort(() => Math.random() - 0.5).slice(0, parseInt(limit));
+
+    if (filtered.length === 0) {
+      if (dueOnly && dueNowCount === 0) {
+        addToast('No cards due for review right now 🎉', 'info');
+      } else {
+        addToast('No cards match your filters', 'info');
+      }
+      return;
+    }
+
+    setDeck(filtered);
+    setRemainingIndices(filtered.map((_, i) => i));
+    setIsFlipped(false);
+    setSessionStats({ correct: 0, incorrect: 0, leveledUp: 0 });
+    setIsReviewing(true);
+  };
+
+  // Home's "Start Review" jumps straight into a due-only session with the
+  // default settings (all languages, 20-card cap). The key changes per click,
+  // so re-entering from Home re-starts a fresh deck; navigating here via the
+  // sidebar (no key) shows the setup screen as usual. If nothing is due,
+  // startReview already toasts that.
+  useEffect(() => {
+    if (!autoStartKey) return;
+    startReview();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoStartKey]);
+
+  const currentWord = deck[remainingIndices[0]];
+
+  const handleAnswer = (correct: boolean) => {
+    if (currentWord) {
+      const key = `${currentWord.word.toLowerCase()}_${currentWord.language}`;
+      // Use the LIVE data (deck is a snapshot; saveWord may have changed it on a requeue)
+      const live = vocabulary[key];
+      const liveStatus = live?.status ?? currentWord.status;
+
+      // Advance/demote the word's learning status on the ladder
+      const newStatus = getNextStatus(liveStatus, correct);
+      // Schedule the next review with SM-2-style spaced repetition
+      const srs = applySrs(live, correct);
+
+      const patch: Partial<WordAnnotation> = {
+        ...srs,
+        lastReviewedAt: Date.now(),
+      };
+      if (newStatus !== liveStatus) {
+        patch.status = newStatus;
+        if (correct) {
+          setSessionStats(prev => ({ ...prev, leveledUp: prev.leveledUp + 1 }));
+        }
+      }
+      saveWord(currentWord.word, currentWord.language, patch);
+    }
+    if (correct) {
+      setSessionStats(prev => ({ ...prev, correct: prev.correct + 1 }));
+      setRemainingIndices(prev => prev.slice(1));
+    } else {
+      setSessionStats(prev => ({ ...prev, incorrect: prev.incorrect + 1 }));
+      // Move to end of queue
+      setRemainingIndices(prev => [...prev.slice(1), prev[0]]);
+    }
+    setIsFlipped(false);
+  };
+
+  // Keyboard shortcuts: Space flips the card, ← / → answer incorrect / correct
+  useEffect(() => {
+    if (!isReviewing || !currentWord) return;
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      // Don't hijack typing or let a focused button double-fire on Space
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (e.target instanceof HTMLButtonElement) return;
+      if (e.repeat) return;
+
+      if (e.code === 'Space') {
+        e.preventDefault();
+        setIsFlipped(f => !f);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        handleAnswer(true);
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        handleAnswer(false);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        setIsReviewing(false);
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isReviewing, currentWord, isFlipped, handleAnswer]);
+
+  if (isReviewing && remainingIndices.length === 0) {
+    return (
+      <div className="focused-safe-area h-full min-h-0">
+      <div className="h-full overflow-y-auto p-4 sm:p-8 max-w-2xl mx-auto text-center space-y-8 py-12 sm:py-20">
+        <div className="w-20 h-20 bg-primary/10 rounded-full flex items-center justify-center mx-auto">
+          <CheckCircle2 className="h-10 w-10 text-primary" />
+        </div>
+        <div className="space-y-2">
+          <h2 className="text-3xl font-semibold tracking-tight-apple">Review Complete!</h2>
+          <p className="text-muted-foreground text-base">You've finished this session.</p>
+        </div>
+        <div className="grid grid-cols-2 gap-4 max-w-sm mx-auto">
+          <Card className="border-hairline bg-card">
+            <CardHeader className="p-4 pb-2">
+              <CardTitle className="text-2xl font-semibold tracking-tight-apple text-green-500">{sessionStats.correct}</CardTitle>
+              <CardDescription className="text-base">Correct</CardDescription>
+            </CardHeader>
+          </Card>
+          <Card className="border-hairline bg-card">
+            <CardHeader className="p-4 pb-2">
+              <CardTitle className="text-2xl font-semibold tracking-tight-apple text-red-500">{sessionStats.incorrect}</CardTitle>
+              <CardDescription className="text-base">Incorrect</CardDescription>
+            </CardHeader>
+          </Card>
+        </div>
+        <p className="text-sm text-muted-foreground">
+          {sessionStats.leveledUp > 0
+            ? `${sessionStats.leveledUp} word${sessionStats.leveledUp > 1 ? 's' : ''} leveled up this session 🎉`
+            : 'No words leveled up this session'}
+        </p>
+        <Button onClick={() => setIsReviewing(false)} className="gap-2">
+          <RotateCcw className="h-4 w-4" />
+          Back to Setup
+        </Button>
+      </div>
+      </div>
+    );
+  }
+
+  if (isReviewing && currentWord) {
+    const progress = ((deck.length - remainingIndices.length) / deck.length) * 100;
+
+    return (
+      <div className="focused-safe-area h-full min-h-0">
+      <div data-slot="review-session" className="mx-auto flex h-full min-h-0 w-full max-w-2xl flex-col gap-3 p-3 sm:gap-6 sm:p-8">
+        <div className="flex shrink-0 items-center gap-3">
+          <Button
+            variant="ghost"
+            size="icon"
+            className="shrink-0"
+            onClick={() => setIsReviewing(false)}
+            aria-label="Exit review session"
+          >
+            <X className="h-4 w-4" />
+          </Button>
+          <div className="flex-1 space-y-2">
+            <div className="flex justify-between items-center text-sm font-medium text-muted-foreground">
+              <span>Progress</span>
+              <span>{deck.length - remainingIndices.length} / {deck.length}</span>
+            </div>
+            <Progress value={progress} className="h-1.5" />
+          </div>
+        </div>
+
+        <div className="flex min-h-0 flex-1 items-center justify-center py-1 sm:py-4">
+          <AnimatePresence mode="wait">
+            <motion.div
+              key={currentWord.id + (isFlipped ? '-back' : '-front')}
+              initial={{ rotateY: isFlipped ? -90 : 90, opacity: 0 }}
+              animate={{ rotateY: 0, opacity: 1 }}
+              exit={{ rotateY: isFlipped ? 90 : -90, opacity: 0 }}
+              transition={{ duration: 0.2 }}
+              className="group relative h-full min-h-[260px] max-h-[56vh] w-full max-w-md cursor-pointer sm:min-h-[320px] md:h-auto md:min-h-0 md:max-h-none md:aspect-[4/3]"
+              onClick={() => setIsFlipped(!isFlipped)}
+            >
+              <Card className={cn(
+                "w-full h-full flex flex-col items-center justify-center text-center p-5 sm:p-8 border-2 transition-colors rounded-3xl",
+                isFlipped ? "bg-primary/5 border-primary/20" : "bg-card border-hairline"
+              )}>
+                <div className="absolute top-4 left-4">
+                  <Badge variant="outline" className="gap-1 rounded-full border-hairline">
+                    <Globe className="h-3 w-3" />
+                    {languages.find(l => l.id === currentWord.language)?.name}
+                  </Badge>
+                </div>
+                
+                <div className="space-y-6">
+                  {!isFlipped ? (
+                    <div className="space-y-2">
+                      <h2 className="text-4xl font-semibold tracking-tight-apple sm:text-5xl">{currentWord.word}</h2>
+                      {currentWord.parentWord && (
+                        <p className="text-sm text-muted-foreground italic">
+                          Parent: {currentWord.parentWord}
+                        </p>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="space-y-4">
+                      <h2 className="text-3xl font-semibold tracking-tight-apple text-primary sm:text-4xl">{resolveTranslation(vocabulary, currentWord)}</h2>
+                      {currentWord.definition && (
+                        <p className="text-muted-foreground italic text-base">{currentWord.definition}</p>
+                      )}
+                      {currentWord.tags.length > 0 && (
+                        <div className="flex flex-wrap justify-center gap-1 pt-4">
+                          {currentWord.tags.map(tag => (
+                            <Badge key={tag} variant="secondary" className="text-[10px] rounded-full">
+                              {tag}
+                            </Badge>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                <div className="absolute bottom-6 text-xs text-muted-foreground flex items-center gap-2">
+                  <RotateCcw className="h-3 w-3" />
+                  Click or press Space to flip
+                </div>
+              </Card>
+            </motion.div>
+          </AnimatePresence>
+        </div>
+
+        <div className="hidden items-center justify-center gap-2 text-xs text-muted-foreground sm:flex">
+          <span className="flex items-center gap-1.5">
+            <kbd className="rounded-md border border-hairline bg-muted px-1.5 py-0.5 font-mono text-[10px]">Space</kbd>
+            flip
+          </span>
+          <span className="text-muted-foreground/50">·</span>
+          <span className="flex items-center gap-1.5">
+            <kbd className="rounded-md border border-hairline bg-muted px-1.5 py-0.5 font-mono text-[10px]">←</kbd>
+            incorrect
+          </span>
+          <span className="text-muted-foreground/50">·</span>
+          <span className="flex items-center gap-1.5">
+            <kbd className="rounded-md border border-hairline bg-muted px-1.5 py-0.5 font-mono text-[10px]">→</kbd>
+            correct
+          </span>
+        </div>
+
+        <div className="grid shrink-0 grid-cols-2 gap-3 sm:gap-4">
+          <Button 
+            variant="outline" 
+            size="lg" 
+            className="h-14 gap-1.5 border-red-200 text-red-500 hover:bg-red-50 hover:text-red-600 dark:border-red-900/50 dark:hover:bg-red-900/20 sm:h-16 sm:gap-2"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              handleAnswer(false);
+            }}
+          >
+            <XCircle className="h-5 w-5 sm:h-6 sm:w-6" />
+            Incorrect
+          </Button>
+          <Button 
+            variant="outline" 
+            size="lg" 
+            className="h-14 gap-1.5 border-green-200 text-green-500 hover:bg-green-50 hover:text-green-600 dark:border-green-900/50 dark:hover:bg-green-900/20 sm:h-16 sm:gap-2"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              handleAnswer(true);
+            }}
+          >
+            <CheckCircle2 className="h-5 w-5 sm:h-6 sm:w-6" />
+            Correct
+          </Button>
+        </div>
+      </div>
+      </div>
+    );
+  }
+
+  return (
+    <PageLayout>
+      <PageHeader
+        icon={Brain}
+        title="Review"
+        subtitle="Practice your vocabulary with spaced repetition."
+        actions={(
+          <Button variant="ghost" size="sm" className="gap-1.5 text-muted-foreground" onClick={() => setShowHow(v => !v)}>
+            <Info className="h-4 w-4" />
+            How review works
+            <ChevronDown className={cn("h-3.5 w-3.5 transition-transform duration-200", showHow && "rotate-180")} />
+          </Button>
+        )}
+      />
+
+      <div className="md:hidden">
+        <Button variant="ghost" size="sm" className="gap-1.5 text-muted-foreground" onClick={() => setShowHow(v => !v)}>
+          <Info className="h-4 w-4" />
+          How review works
+          <ChevronDown className={cn("h-3.5 w-3.5 transition-transform duration-200", showHow && "rotate-180")} />
+        </Button>
+      </div>
+
+      <div>
+        <AnimatePresence initial={false}>
+          {showHow && (
+            <motion.div
+              initial={{ height: 0, opacity: 0 }}
+              animate={{ height: 'auto', opacity: 1 }}
+              exit={{ height: 0, opacity: 0 }}
+              transition={{ duration: 0.2, ease: 'easeOut' }}
+              className="overflow-hidden"
+            >
+              <p className="rounded-xl border border-border/70 bg-muted/20 px-4 py-3 text-sm leading-5 text-muted-foreground">
+                Review words with SM-2 spaced repetition. Correct answers level words up
+                (Familiar → Learning → Solid → Known) and schedule the next review; incorrect
+                answers bring the word back this session and re-schedule it for tomorrow.
+              </p>
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </div>
+
+      <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[minmax(0,2fr)_minmax(280px,1fr)]">
+        <Card className="gap-0 rounded-xl border border-border/70 bg-card py-0 ring-0">
+          <CardHeader className="border-b border-border/60 px-6 py-5">
+            <CardTitle className="flex items-center gap-2 text-lg font-semibold tracking-tight-apple">
+              <Settings2 className="h-4 w-4 text-muted-foreground" />
+              Session Settings
+            </CardTitle>
+            <CardDescription>Configure your review deck.</CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-6 px-6 py-6">
+            <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+              <div className="space-y-2">
+                <Label className="flex items-center gap-2 text-sm font-medium">
+                  <Globe className="h-4 w-4" />
+                  Language
+                </Label>
+                <Select value={langFilter} onValueChange={(val) => setLangFilter(val ?? 'all')}>
+                  <SelectTrigger className="w-full">
+                    <SelectValue placeholder="All Languages" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">All Languages</SelectItem>
+                    {languages.map(l => (
+                      <SelectItem key={l.id} value={l.id}>{l.name}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-2">
+                <Label className="flex items-center gap-2 text-sm font-medium">
+                  <Filter className="h-4 w-4" />
+                  Learning Status
+                </Label>
+                <Select value={statusFilter} onValueChange={(val) => setStatusFilter(val ?? 'all')}>
+                  <SelectTrigger className="w-full">
+                    <SelectValue placeholder="All Statuses" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">All Statuses</SelectItem>
+                    <SelectItem value="learning-1">Familiar</SelectItem>
+                    <SelectItem value="learning-2">Learning</SelectItem>
+                    <SelectItem value="learning-3">Solid</SelectItem>
+                    <SelectItem value="known">Known</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-2">
+                <Label className="flex items-center gap-2 text-sm font-medium">
+                  <Layers className="h-4 w-4" />
+                  Card Limit
+                </Label>
+                <Select value={limit} onValueChange={(val) => setLimit(val ?? '20')}>
+                  <SelectTrigger className="w-full">
+                    <SelectValue placeholder="20 cards" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="10">10 cards</SelectItem>
+                    <SelectItem value="20">20 cards</SelectItem>
+                    <SelectItem value="50">50 cards</SelectItem>
+                    <SelectItem value="100">100 cards</SelectItem>
+                    <SelectItem value="1000">All available</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+            <div className="divide-y divide-border/60 overflow-hidden rounded-xl border border-border/70 bg-muted/20">
+              <div className="flex items-center justify-between gap-4 px-4 py-4">
+                <div className="space-y-0.5">
+                  <Label className="text-sm font-medium">Only due cards</Label>
+                  <p className="text-xs text-muted-foreground">
+                    Review words currently scheduled for review.
+                  </p>
+                </div>
+                <Switch checked={dueOnly} onCheckedChange={setDueOnly} />
+              </div>
+              <div className="flex items-center justify-between gap-4 px-4 py-4">
+                <div className="space-y-0.5">
+                  <Label className="text-sm font-medium">Hide Parent Words</Label>
+                  <p className="text-xs text-muted-foreground">
+                    Review only the inflected forms — the lemma is not shown separately.
+                  </p>
+                </div>
+                <Switch
+                  checked={settings.hideParentWords}
+                  onCheckedChange={(val) => updateSettings({ hideParentWords: val })}
+                />
+              </div>
+            </div>
+          </CardContent>
+          <CardFooter className="border-t border-border/60 bg-muted/20 px-6 py-4">
+            <Button 
+              className="h-10 w-full gap-2" 
+              onClick={startReview}
+              disabled={vocabList.length === 0}
+            >
+              <Brain className="h-5 w-5" />
+              Start Review Session
+            </Button>
+          </CardFooter>
+        </Card>
+
+        <Card className="self-start gap-0 rounded-xl border border-border/70 bg-card py-0 ring-0">
+          <CardHeader className="border-b border-border/60 px-6 py-5">
+            <CardTitle className="text-lg font-semibold tracking-tight-apple">Deck Stats</CardTitle>
+            <CardDescription>Available for review</CardDescription>
+          </CardHeader>
+          <CardContent className="px-6 py-1">
+            <div className="divide-y divide-border/50">
+              <div className="flex items-center justify-between py-3">
+                <span className="flex items-center gap-2 text-sm text-muted-foreground">
+                  <Clock className="h-4 w-4" />
+                  Due Now
+                </span>
+                <span className="font-semibold text-lg text-primary">{dueNowCount}</span>
+              </div>
+              <div className="flex items-center justify-between py-3">
+                <span className="flex items-center gap-2 text-sm text-muted-foreground">
+                  <BookOpen className="h-4 w-4" />
+                  Total Vocabulary
+                </span>
+                <span className="font-semibold text-lg">{vocabList.length}</span>
+              </div>
+              <div className="flex items-center justify-between py-3">
+                <span className="flex items-center gap-2 text-sm text-muted-foreground">
+                  <RotateCw className="h-4 w-4" />
+                  Learning
+                </span>
+                <span className="font-semibold text-lg text-amber-400">
+                  {vocabList.filter(v => v.status.startsWith('learning')).length}
+                </span>
+              </div>
+              <div className="flex items-center justify-between py-3">
+                <span className="flex items-center gap-2 text-sm text-muted-foreground">
+                  <CheckCircle2 className="h-4 w-4" />
+                  Known
+                </span>
+                <span className="font-semibold text-lg text-green-500">
+                  {vocabList.filter(v => v.status === 'known').length}
+                </span>
+              </div>
+            </div>
+          </CardContent>
+        </Card>
+      </div>
+    </PageLayout>
+  );
+}
