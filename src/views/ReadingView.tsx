@@ -545,14 +545,13 @@ export default function ReadingView({ textId, onBack }: ReadingViewProps) {
     const selectedSpans = container.querySelectorAll<HTMLElement>('span.token-copy-selected');
     if (selectedSpans.length > 0) {
       let text = '';
-      let firstRect: DOMRect | null = null;
-      let lastRect: DOMRect | null = null;
-      selectedSpans.forEach((span, i) => {
+      const rects: DOMRect[] = [];
+      selectedSpans.forEach(span => {
         text += span.textContent || '';
-        const rect = span.getBoundingClientRect();
-        if (i === 0) firstRect = rect;
-        lastRect = rect;
+        rects.push(span.getBoundingClientRect());
       });
+      const firstRect = rects[0];
+      const lastRect = rects[rects.length - 1];
       if (firstRect && lastRect) {
         const combinedRect = new DOMRect(
           firstRect.left,

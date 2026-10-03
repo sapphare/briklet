@@ -4,11 +4,18 @@
 @import "@fontsource-variable/geist";
 @import "@fontsource-variable/space-grotesk";
 @import "@fontsource-variable/jetbrains-mono";
+/* Cyrillic coverage for headings. Space Grotesk is Latin/Vietnamese-only, so
+   Russian headings would otherwise drop to a system font. Onest is a free
+   (SIL Open Font License 1.1), geometric sans with full Cyrillic; it sits
+   AFTER Space Grotesk, so it only paints the glyphs Space Grotesk lacks and
+   the Latin design is untouched. The body font (Geist) and the mono accent
+   (JetBrains Mono) already ship Cyrillic. */
+@import "@fontsource-variable/onest";
 
 @custom-variant dark (&:is(.dark *));
 
 @theme inline {
-    --font-heading: "Space Grotesk Variable", "Space Grotesk", system-ui, sans-serif;
+    --font-heading: "Space Grotesk Variable", "Space Grotesk", "Onest Variable", "Onest", system-ui, sans-serif;
     --font-sans: "Geist Variable", "Inter", system-ui, -apple-system, sans-serif;
     --font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, monospace;
     --color-sidebar-ring: var(--sidebar-ring);

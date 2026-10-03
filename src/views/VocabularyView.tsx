@@ -435,13 +435,26 @@ export default function VocabularyView() {
 
         </div>
 
-        <div className="flex flex-wrap items-center gap-x-6 gap-y-3 border-t border-border/60 pt-4">
-          <div className="flex items-center gap-2">
-            <Label htmlFor="show-ignored" className="text-sm font-medium cursor-pointer">Show Ignored</Label>
+        {/* One full-width row per toggle (label left, switch right), matching
+            the Review session-settings switch group — the two switches were
+            crammed together on the left and left the rest of the bar empty. */}
+        <div className="flex flex-col divide-y divide-border/60 overflow-hidden rounded-xl border border-border/70 bg-muted/20">
+          <div className="flex items-center justify-between gap-4 px-4 py-3">
+            <div className="min-w-0 space-y-0.5">
+              <Label htmlFor="show-ignored" className="cursor-pointer text-sm font-medium">Show Ignored</Label>
+              <p className="text-xs text-muted-foreground">
+                Include ignored words in the list and in exports.
+              </p>
+            </div>
             <Switch id="show-ignored" checked={showIgnored} onCheckedChange={setShowIgnored} />
           </div>
-          <div className="flex items-center gap-2">
-            <Label htmlFor="hide-parent-words" className="text-sm font-medium cursor-pointer">Hide Parent Words</Label>
+          <div className="flex items-center justify-between gap-4 px-4 py-3">
+            <div className="min-w-0 space-y-0.5">
+              <Label htmlFor="hide-parent-words" className="cursor-pointer text-sm font-medium">Hide Parent Words</Label>
+              <p className="text-xs text-muted-foreground">
+                List only the inflected forms — the lemma is not shown separately.
+              </p>
+            </div>
             <Switch
               id="hide-parent-words"
               checked={settings.hideParentWords}

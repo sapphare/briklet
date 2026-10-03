@@ -130,6 +130,7 @@ export default function WordAnnotationDialog({
   onSave,
   contextLabel,
   sourceTextId,
+  texts,
 }: WordAnnotationDialogProps) {
   const [editing, setEditing] = useState<EditingState>(emptyState);
   const [moreOpen, setMoreOpen] = useState(false);

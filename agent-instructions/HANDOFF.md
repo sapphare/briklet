@@ -32,6 +32,16 @@
 
 ## 0. Change Log
 
+### 03.10 / Oct 3, 2026 — Unblocked the staged reader/vocabulary work (typecheck), full-width Vocabulary toggles, and Cyrillic heading font
+
+**Two pre-existing typecheck errors fixed (the branch did not typecheck before this).** `src/components/WordAnnotationDialog.tsx` already received a `texts` prop from both reader call sites but never destructured it, so its own body referenced an undeclared `texts` (which also left a callback parameter implicitly `any`) — `texts,` is now destructured from the props. In `src/views/ReadingView.tsx`, the copy-mode rect collection narrowed `firstRect`/`lastRect` to `never` because they were assigned inside a `forEach` callback: the spans are now collected into a `const rects: DOMRect[]` and the first/last are read after the loop. `npx tsc --noEmit`-equivalent (`npx tsc --noEmit`) is now clean. No behaviour changed — this only made the already-staged copy-mode + parent-word features compile.
+
+**Vocabulary toggle bar spans the full width (`src/views/VocabularyView.tsx`).** "Show Ignored" and "Hide Parent Words" were crammed side by side on the left of an empty bar; they are now one full-width row per toggle (label + one-line description left, switch right) in a `divide-y` rounded group, matching the Review session-settings switch group. Measured in the browser at 1280×900: the group spans **926 px** (x 305→1231), labels seat at x=322 and both switches at x=1182 (the right edge).
+
+**Cyrillic (Russian) headings (`src/index.css`, `package.json`).** Space Grotesk is Latin/Vietnamese-only, so Russian headings dropped to a system font. Added `@fontsource-variable/onest` — a free, **SIL Open Font License 1.1** geometric sans with full Cyrillic — to the `--font-heading` stack *after* Space Grotesk, so it only paints the glyphs Space Grotesk lacks and the Latin design is untouched. `@fontsource-variable/geist` (body) and `@fontsource-variable/jetbrains-mono` (mono accent) already ship Cyrillic, so no other stack needed changing. Verified in the browser: a Cyrillic heading renders through the fallback chain to Onest (its width differs from generic `sans-serif`), Latin headings are unchanged, and no font is fetched at runtime (all self-hosted via `@fontsource`).
+
+**Validation.** `npx tsc --noEmit` clean; `npm run lint` clean; `npm run build` OK; all **13** logic suites pass; Playwright full suite run serialized (`--workers=1`) against a warm dev server → **91 passed / 23 intentional skips**, no regressions. (Two early failures — `ux-batch.spec.ts:71` and `persistence.spec.ts:264` — reproduced only under parallel workers and pass in isolation and in the serialized run; they are dev-server contention, not code.)
+
 ### 03.10 / Oct 3, 2026 — Git collaboration policy + release-oriented repository cleanup
 
 **GitHub publication follow-up.** The new `sapphare/briklet` repository was initialized on GitHub with an MIT `LICENSE`. Its one-file, unrelated initial history was fetched and merged into local `main` without force-pushing or discarding either history; `README.md` now links the chosen license. The combined branch was then prepared for its first push.
