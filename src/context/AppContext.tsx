@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useEffect, useRef, useState, useCallback } from 'react';
 import { v4 as uuidv4 } from 'uuid';
-import { AppState, TextContent, WordAnnotation, LanguageConfig, AppSettings, BookChapter } from '../types';
+import { AppState, TextContent, WordAnnotation, LanguageConfig, AppSettings, BookChapter, ViewPreferences } from '../types';
+import { defaultViewPreferences, normalizeViewPreferences } from '../lib/preferences';
 import { chunkChapters, chunkPlainText, MAX_CHAPTER_CHARS } from '../lib/books';
 import { loadState, saveState } from '../lib/storage';
 import { CURRENT_SCHEMA_VERSION, migrateState } from '../lib/migrations';
@@ -15,7 +16,10 @@ interface AppContextType extends AppState {
   saveWord: (word: string, language: string, annotation: Partial<WordAnnotation>) => void;
   deleteWord: (word: string, language: string) => void;
   updateSettings: (settings: Partial<AppSettings>) => void;
-  saveReadingProgress: (textId: string, chapterIndex: number, scrollTop: number, pageIndex?: number) => void;
+  /** Persist a per-screen list filter selection (Library language, completion,
+      Vocabulary language/status, Review language/status, Stats language). */
+  updatePreferences: (preferences: Partial<ViewPreferences>) => void;
+  saveReadingProgress: (textId: string, chapterIndex: number, scrollTop: number, pageIndex?: number, anchor?: number) => void;
   addLanguage: (name: string, dictionaryUrlTemplate?: string, code?: string) => void;
   updateLanguage: (id: string, changes: LanguageChanges) => void;
   deleteLanguage: (id: string) => void;
@@ -70,6 +74,7 @@ const createDefaultState = (): AppState => ({
   vocabulary: {},
   languages: defaultLanguages,
   settings: defaultSettings,
+  preferences: defaultViewPreferences,
   readingProgress: {},
 });
 
@@ -111,6 +116,7 @@ const normalizeState = (raw: AppState): AppState => {
     // Merge so older saved states (missing newer settings) still get defaults
     // instead of silently falling back to falsy/undefined.
     settings: { ...defaultSettings, ...raw.settings },
+    preferences: normalizeViewPreferences(raw.preferences),
   };
 };
 
@@ -300,20 +306,30 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setState(prev => ({ ...prev, settings: { ...prev.settings, ...settings } }));
   };
 
-  const saveReadingProgress = (textId: string, chapterIndex: number, scrollTop: number, pageIndex?: number) => {
+  const updatePreferences = (preferences: Partial<ViewPreferences>) => {
+    setState(prev => ({ ...prev, preferences: { ...prev.preferences, ...preferences } }));
+  };
+
+  const saveReadingProgress = (textId: string, chapterIndex: number, scrollTop: number, pageIndex?: number, anchor?: number) => {
     setState(prev => {
       const last = prev.readingProgress[textId];
       // Skip writes when the position barely moved — every save serializes the
       // WHOLE state (big books = MBs) to localStorage, so avoid it during
       // continuous scrolling.
-      if (last && last.chapterIndex === chapterIndex && last.pageIndex === pageIndex && Math.abs(last.scrollTop - scrollTop) < 50) {
+      if (
+        last &&
+        last.chapterIndex === chapterIndex &&
+        last.pageIndex === pageIndex &&
+        last.anchor === anchor &&
+        Math.abs(last.scrollTop - scrollTop) < 50
+      ) {
         return prev;
       }
       return {
         ...prev,
         readingProgress: {
           ...prev.readingProgress,
-          [textId]: { chapterIndex, scrollTop, pageIndex, updatedAt: Date.now() },
+          [textId]: { chapterIndex, scrollTop, pageIndex, anchor, updatedAt: Date.now() },
         },
       };
     });
@@ -361,6 +377,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ...state,
       // Merge so older/partial backups don't leave required settings fields undefined
       settings: { ...defaultSettings, ...state.settings },
+      preferences: normalizeViewPreferences(state.preferences),
     }));
   };
 
@@ -377,6 +394,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       saveWord,
       deleteWord,
       updateSettings,
+      updatePreferences,
       saveReadingProgress,
       addLanguage,
       updateLanguage,

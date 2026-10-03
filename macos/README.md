@@ -42,7 +42,7 @@ locates it via `sys._MEIPASS` when frozen (`DIST_DIR` in `app.py`).
 ### Make a distributable .dmg
 
 `macos/dist/Briklet.dmg` is built from the app with a drag-to-install layout
-(app icon + `/Applications` symlink + `images/brand/banner-wide.png` as the
+(app icon + `/Applications` symlink + `assets/brand/banner-wide.png` as the
 window background + the app `.icns` as the volume icon). Recipe:
 
 ```bash
@@ -50,7 +50,7 @@ stage=/tmp/briklet-dmg-stage
 rm -rf $stage && mkdir -p $stage/.background
 cp -R macos/dist/Briklet.app $stage/
 ln -s /Applications $stage/Applications
-sips -z 683 1024 images/brand/banner-wide.png --out $stage/.background/background.png
+sips -z 683 1024 assets/brand/banner-wide.png --out $stage/.background/background.png
 hdiutil create -volname Briklet -srcfolder $stage -ov -format UDRW /tmp/Briklet-tmp.dmg
 # Attach BROWSABLE (no -nobrowse): Finder can't address non-browsable volumes
 # as `disk` objects, which breaks the AppleScript styling step below.

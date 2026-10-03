@@ -2,12 +2,12 @@
 
 
 a = Analysis(
-    ['app.py'],
+    ['/Users/safarghiyasov/Documents/Briklet-main/macos/app.py'],
     pathex=[],
     binaries=[],
-    datas=[('../dist', 'webdist')],
+    datas=[('/Users/safarghiyasov/Documents/Briklet-main/dist', 'webdist'), ('/Users/safarghiyasov/Documents/Briklet-main/macos/briklet_store.py', '.')],
     hiddenimports=[],
-    hookspath=['.venv/lib/python3.12/site-packages/_pyinstaller_hooks_contrib/hooks'],
+    hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
     excludes=[],
@@ -32,7 +32,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=['icon.icns'],
+    icon=['/Users/safarghiyasov/Documents/Briklet-main/macos/icon.icns'],
 )
 coll = COLLECT(
     exe,
@@ -46,6 +46,6 @@ coll = COLLECT(
 app = BUNDLE(
     coll,
     name='Briklet.app',
-    icon='icon.icns',
-    bundle_identifier='com.briklet.app',
+    icon='/Users/safarghiyasov/Documents/Briklet-main/macos/icon.icns',
+    bundle_identifier=None,
 )

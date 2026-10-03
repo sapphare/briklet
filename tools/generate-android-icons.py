@@ -2,14 +2,14 @@
 """Regenerate Android launcher icons from the brand assets.
 
 Run with Pillow available (project venv has it):
-    macos/.venv/bin/python scripts/gen-android-icons.py
+    macos/.venv/bin/python tools/generate-android-icons.py
 
 What it writes into android/app/src/main/res/:
 - Legacy launcher icons (API < 26): mipmap-{mdpi..xxxhdpi}/ic_launcher.png and
-  ic_launcher_round.png = the full-bleed brand image (images/brand/icon-full.png,
+  ic_launcher_round.png = the full-bleed brand image (assets/brand/icon-full.png,
   app dark #1A1A1F with the orange mark) at the standard launcher sizes.
 - Adaptive icons (API 26+): ic_launcher_foreground.png per density = the logo mark
-  (images/brand/icon.png) cropped to the VISIBLE mark's bounding box (alpha
+  (assets/brand/icon.png) cropped to the VISIBLE mark's bounding box (alpha
   thresholded to skip the asymmetric near-transparent halo — raw getbbox() renders
   the B off-center), scaled so the whole mark fits inside the 72dp circle mask (no
   clipping on circle-masked launchers), and centered on a transparent canvas. The
@@ -24,8 +24,8 @@ from PIL import Image
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RES = os.path.join(ROOT, "android", "app", "src", "main", "res")
 
-MARK_SRC = os.path.join(ROOT, "images", "brand", "icon.png")
-FULL_SRC = os.path.join(ROOT, "images", "brand", "icon-full.png")
+MARK_SRC = os.path.join(ROOT, "assets", "brand", "icon.png")
+FULL_SRC = os.path.join(ROOT, "assets", "brand", "icon-full.png")
 
 APP_DARK = "#1A1A1F"
 # The mark source has a faint, ASYMMETRIC near-transparent halo (soft glow).

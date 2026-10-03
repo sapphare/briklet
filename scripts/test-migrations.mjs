@@ -43,6 +43,27 @@ const current = migrateState(validState({ schemaVersion: CURRENT_SCHEMA_VERSION 
 assert(current !== null && current.schemaVersion === CURRENT_SCHEMA_VERSION, 'current-version state passes through');
 assert(current.texts[0].id === 't1', 'current-version data preserved');
 
+// --- v3: persisted per-screen list filters ----------------------------------
+
+// A v2 state has no preferences at all — it must come back with the 'all'
+// defaults so no filter Select is ever uncontrolled.
+const fromV2 = migrateState(validState({ schemaVersion: 2 }));
+assert(fromV2.preferences !== undefined, 'v2 state gains a preferences object');
+assert(fromV2.preferences.libraryLanguage === 'all', 'v3 defaults the library language filter');
+assert(fromV2.preferences.libraryCompletion === 'all', 'v3 defaults the completion filter');
+assert(fromV2.preferences.vocabularyStatus === 'all', 'v3 defaults the vocabulary status filter');
+
+// Filters the user already had are kept; only the missing keys are defaulted.
+const partialV2 = migrateState(validState({ schemaVersion: 2, preferences: { libraryLanguage: 'de' } }));
+assert(partialV2.preferences.libraryLanguage === 'de', 'v3 keeps a saved language filter');
+assert(partialV2.preferences.statsLanguage === 'all', 'v3 fills in the filters that were missing');
+
+// Loading a current-version state that somehow lacks preferences (hand-edited
+// backup, partial restore) is normalized too — normalizeState calls this on
+// every load path, not just the migration.
+const currentNoPrefs = migrateState(validState({ schemaVersion: CURRENT_SCHEMA_VERSION, preferences: undefined }));
+assert(currentNoPrefs.preferences.libraryCompletion === 'all', 'current state without preferences is normalized');
+
 // --- future version (newer build) left untouched ----------------------------
 
 const future = migrateState(validState({ schemaVersion: CURRENT_SCHEMA_VERSION + 5 }));

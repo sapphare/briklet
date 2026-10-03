@@ -6,7 +6,7 @@ Client-side language-learning app (read → annotate words → SM-2 review). No 
 
 - `npm run dev` — Vite dev server (port 3000). `npm run build` — production build to `dist/`.
 - `npm run lint` — this is **only `tsc --noEmit`** (strict). There is no ESLint/Prettier.
-- `npm test` — all 11 suites. Single suite: `npm run test:<name>` (`books|chapter|phrases|vocab|languages|srs|backup|search|images|home|migrations`).
+- `npm test` — all 13 suites. Single suite: `npm run test:<name>` (`books|chapter|phrases|vocab|languages|srs|backup|search|images|home|migrations|preferences|anchor`).
 - Verify order (matches CI in `.github/workflows/ci.yml`): `lint` → `build` → `test`.
 - Path alias: `@/*` → `src/*` (`vite.config.ts`, `tsconfig.json`).
 
@@ -18,7 +18,7 @@ Client-side language-learning app (read → annotate words → SM-2 review). No 
 
 ## Architecture
 
-- Entry: `src/main.tsx` → `src/App.tsx` (shell: `useState<View>` routing, **no router library**; `go(view)` is the only nav entry point).
+- Entry: `src/main.tsx` → `src/App.tsx` (shell: `useState<View>` routing, **no router library**; `go(view)` = forward nav and `goBack()` = one step back are the only nav entry points). Every forward step also pushes a tagged History entry (`{ brikletView, brikletIndex }`) and `popstate` applies it, so the system/browser Back button retraces the path the user walked (Home → Review → Back → Home, Vocabulary → Review → Back → Vocabulary); the Android `backButton` listener calls the same `goBack()`. Transient state — a running review session, a flipped or half-swiped card — never adds an entry, so Back cannot step through card states or grade/advance a card (it just unmounts the surface).
 - State: single store `src/context/AppContext.tsx` (`useApp()`). Components **never touch storage** — mutate only via context actions, which return new state objects.
 - `src/lib/` = pure logic (no React/DOM), unit-tested. `src/views/` = one screen per file. `src/components/` = shared UI; `ui/` = base-ui wrappers.
 - Full map: `docs/ARCHITECTURE.md`. Team workflow: read `agent-instructions/GUIDELINES.md` before coding; log every change in `agent-instructions/HANDOFF.md` §0.
@@ -30,6 +30,9 @@ Client-side language-learning app (read → annotate words → SM-2 review). No 
 - Schema changes: bump `CURRENT_SCHEMA_VERSION` in `src/lib/migrations.ts`, append a migration (never edit old ones), cover in `scripts/test-migrations.mjs`. Missing `schemaVersion` = v1; never downgrade newer data.
 - Book HTML is untrusted: always via DOMPurify allowlist (`src/lib/sanitize.ts`); inline `<img>` only as base64 raster `data:` URLs. `ChapterReader` injects via `dangerouslySetInnerHTML` and updates imperatively (not React-reconciled) — only re-class changed words.
 - Persistence: `src/lib/storage.ts` facade picks backend via `isDesktop()` (`window.pywebview.api`). Browser = IndexedDB source of truth + `localStorage` mirror for fast boot; macOS = `briklet_state.json`. Writes debounced (~500ms) + flush on hide/close. `readingProgress` excluded from backup auto-save deps.
+- Per-screen list filters live in `state.preferences` (`src/lib/preferences.ts`, `updatePreferences`) — NEVER in component state: Library/Vocabulary/Review/Stats each remember their own language (+ status/completion) across navigation and restart. Search text, dialogs and selections stay transient.
+- Reading positions: `readingProgress[textId]` = `{ chapterIndex, scrollTop, pageIndex?, anchor?, updatedAt }`. `anchor` is the stable character offset of the first visible word (see `src/lib/readingAnchor.ts`) and WINS over `scrollTop` on resume, so a font/viewport reflow can't lose the spot. Token mode uses `-1` as its chapter index; saves are debounced and the unmount save falls back to the last measured position when the DOM is already detached.
+- Book word-processing status (`Not started / In progress / Finished`, `src/lib/bookStatus.ts`) is derived ONLY from `textWordCoverage` — never from reading position.
 
 ## Gotchas
 
@@ -37,7 +40,7 @@ Client-side language-learning app (read → annotate words → SM-2 review). No 
 - Scroll wrapper in `App.tsx` must stay `min-h-full`, not `h-full`, or tall pages hide their last rows behind the mobile bottom bar.
 - Mobile (<`md`): bottom 5-tab bar, Settings is a header gear, bar unmounts in reader. Desktop (≥`md`): sidebar collapses to `w-16` rail via `settings.sidebarCollapsed`.
 - `tsconfig` has `noUnusedLocals` + `noUnusedParameters` — unused imports/vars fail `lint`.
-- CDP/harness scripts are temp-only: keep in `/tmp`, never commit to `scripts/` (only the 11 suites + helpers live there).
+- CDP/harness scripts are temp-only: keep in `/tmp`, never commit to `scripts/` (only the 13 suites + helpers live there).
 
 ## Packaging — only on explicit request
 

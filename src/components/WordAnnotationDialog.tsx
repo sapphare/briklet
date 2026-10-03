@@ -1,4 +1,4 @@
-import { useState, useEffect, useId } from 'react';
+import { useState, useEffect } from 'react';
 import type { FormEvent } from 'react';
 import { Button } from './ui/button';
 import {
@@ -24,7 +24,39 @@ import {
 import type { LucideIcon } from 'lucide-react';
 import { cn } from '../lib/utils';
 import AnnotationImage from './AnnotationImage';
-import type { LanguageConfig, LearningStatus, WordAnnotation } from '../types';
+import ParentWordPicker from './ParentWordPicker';
+import type { LanguageConfig, LearningStatus, WordAnnotation, TextContent } from '../types';
+
+/** Extract a sentence/snippet around the word from the text content. */
+function extractUsageContext(textContent: string, word: string): string {
+  // Simple approach: find the word in the text and return surrounding context
+  // (up to ~200 chars before and after)
+  const lowerText = textContent.toLowerCase();
+  const lowerWord = word.toLowerCase();
+  const index = lowerText.indexOf(lowerWord);
+  if (index === -1) return '';
+
+  const contextRadius = 150;
+  const start = Math.max(0, index - contextRadius);
+  const end = Math.min(textContent.length, index + word.length + contextRadius);
+
+  let context = textContent.slice(start, end).trim();
+
+  // Try to expand to sentence boundaries
+  const beforePeriod = context.lastIndexOf('.');
+  const afterPeriod = context.indexOf('.');
+  if (beforePeriod > 0 && beforePeriod < context.length / 2) {
+    context = context.slice(beforePeriod + 1).trim();
+  }
+  if (afterPeriod > 0 && afterPeriod > context.length / 2) {
+    context = context.slice(0, afterPeriod + 1).trim();
+  }
+
+  // Clean up: remove excessive whitespace
+  context = context.replace(/\s+/g, ' ');
+
+  return context.length > 300 ? context.slice(0, 300) + '…' : context;
+}
 
 interface WordAnnotationDialogProps {
   open: boolean;
@@ -39,6 +71,8 @@ interface WordAnnotationDialogProps {
   /** The text the dialog was opened from — the context label is only shown
       when it is true for the word being edited (no fake source info). */
   sourceTextId?: string;
+  /** All texts, used to extract usage context from the source text. */
+  texts?: TextContent[];
 }
 
 interface EditingState {
@@ -48,6 +82,7 @@ interface EditingState {
   tags: string[];
   status: LearningStatus;
   parentWord: string;
+  usageContext: string;
 }
 
 const emptyState = (): EditingState => ({
@@ -57,6 +92,7 @@ const emptyState = (): EditingState => ({
   tags: [],
   status: 'new',
   parentWord: '',
+  usageContext: '',
 });
 
 /** Learning status options in display order. 'new' stays the not-yet-seen
@@ -95,9 +131,6 @@ export default function WordAnnotationDialog({
   contextLabel,
   sourceTextId,
 }: WordAnnotationDialogProps) {
-  // Unique per mounted dialog — ReadingView + ChapterReader both render this
-  // component (chapter mode), so a hardcoded id would collide in the DOM.
-  const datalistId = useId();
   const [editing, setEditing] = useState<EditingState>(emptyState);
   const [moreOpen, setMoreOpen] = useState(false);
   const [tagInput, setTagInput] = useState('');
@@ -113,6 +146,7 @@ export default function WordAnnotationDialog({
       tags: existing?.tags || [],
       status: existing?.status || 'new',
       parentWord: existing?.parentWord || '',
+      usageContext: existing?.usageContext || '',
     });
     // Collapsed by default for a new annotation; auto-opened when editing an
     // existing one that already has advanced data (so nothing hides silently).
@@ -125,6 +159,52 @@ export default function WordAnnotationDialog({
     setTagInput('');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, word, language]);
+
+  // Auto-fill translation and status from parent word when it changes.
+  useEffect(() => {
+    const parent = editing.parentWord.trim();
+    if (!parent) return;
+    const parentKey = `${parent.toLowerCase()}_${language}`;
+    const parentEntry = vocabulary[parentKey];
+    if (parentEntry) {
+      setEditing(prev => {
+        const updates: Partial<EditingState> = {};
+        // Only auto-fill translation if the user hasn't entered one yet
+        if (!prev.translation.trim() && parentEntry.translation) {
+          updates.translation = parentEntry.translation;
+        }
+        // Only auto-fill status if the user hasn't explicitly chosen one yet (still 'new')
+        if (prev.status === 'new' && parentEntry.status !== 'new') {
+          updates.status = parentEntry.status;
+        }
+        // Auto-fill usage context if parent has it and current is empty
+        if (!prev.usageContext.trim() && parentEntry.usageContext) {
+          updates.usageContext = parentEntry.usageContext;
+        }
+        return Object.keys(updates).length > 0 ? { ...prev, ...updates } : prev;
+      });
+    }
+  }, [editing.parentWord, vocabulary, language]);
+
+  // Extract usage context from source text for new annotations.
+  useEffect(() => {
+    if (!open || !word || !sourceTextId || !texts) return;
+    const existing = vocabulary[`${word.toLowerCase()}_${language}`];
+    // Only auto-fill from source text for NEW annotations (no existing entry)
+    if (existing) return;
+    const sourceText = texts.find(t => t.id === sourceTextId);
+    if (!sourceText) return;
+    // Extract a sentence or snippet around the word from the text content
+    const context = extractUsageContext(sourceText.content, word);
+    if (context) {
+      setEditing(prev => {
+        if (!prev.usageContext.trim()) {
+          return { ...prev, usageContext: context };
+        }
+        return prev;
+      });
+    }
+  }, [open, word, sourceTextId, texts, vocabulary, language]);
 
   const existing = word ? vocabulary[`${word.toLowerCase()}_${language}`] : undefined;
 
@@ -297,7 +377,7 @@ export default function WordAnnotationDialog({
                     More details <span className="font-normal text-muted-foreground">(optional)</span>
                   </span>
                   <span className="block text-xs text-muted-foreground">
-                    Definition, parent word, image, tags
+                    Definition, parent word, image, tags, usage context
                   </span>
                 </span>
                 <ChevronDown
@@ -326,23 +406,16 @@ export default function WordAnnotationDialog({
                       cell stretches and its rows inflate (12px taller inputs). */}
                   <div className="grid items-start gap-4 sm:grid-cols-2">
                     <div className="grid gap-2">
-                      <Label htmlFor="parentWord" className="text-sm font-semibold text-foreground">
+                      <Label className="text-sm font-semibold text-foreground">
                         Parent word
                       </Label>
-                      <Input
-                        id="parentWord"
-                        placeholder="Base form / lemma"
+                      <ParentWordPicker
                         value={editing.parentWord}
-                        onChange={(e) => setEditing({ ...editing, parentWord: e.target.value })}
-                        list={datalistId}
+                        onChange={(parentWord) => setEditing({ ...editing, parentWord })}
+                        vocabulary={vocabulary}
+                        language={language}
+                        selfWord={word}
                       />
-                      <datalist id={datalistId}>
-                        {(Object.values(vocabulary) as WordAnnotation[])
-                          .filter(v => v.language === language && v.word.toLowerCase() !== word?.toLowerCase())
-                          .map(v => (
-                            <option key={v.id} value={v.word} />
-                          ))}
-                      </datalist>
                       {parentState && (
                         <p className={cn("text-xs", parentState === 'new' ? "text-primary" : "text-muted-foreground")}>
                           {parentState === 'new'
@@ -425,11 +498,28 @@ export default function WordAnnotationDialog({
                         }
                       }}
                     />
-                    <p className="text-xs text-muted-foreground">Press Enter or comma to add tags</p>
-                  </div>
-                </div>
-              )}
-            </div>
+<p className="text-xs text-muted-foreground">Press Enter or comma to add tags</p>
+                   </div>
+
+                   {/* Usage context — where/how the word was used */}
+                   <div className="grid gap-2">
+                     <Label htmlFor="usageContext" className="text-sm font-semibold text-foreground">
+                       Usage context
+                     </Label>
+                     <Textarea
+                       id="usageContext"
+                       placeholder="Sentence or note about how this word was used..."
+                       value={editing.usageContext}
+                       onChange={(e) => setEditing({ ...editing, usageContext: e.target.value })}
+                       rows={2}
+                     />
+                     <p className="text-xs text-muted-foreground">
+                       Optional: add a sentence or note about where you encountered this word
+                     </p>
+                   </div>
+                 </div>
+               )}
+             </div>
           </div>
 
           {/* Sticky footer — always visible; Save dominant (orange, most width on mobile) */}

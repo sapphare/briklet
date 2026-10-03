@@ -53,7 +53,10 @@ test('Vocabulary and Review share one desktop application system', async ({ page
   expect(searchStyle.height).toBe(40);
   expect(vocabularySelectStyle.height).toBe(searchStyle.height);
   expect(vocabularySelectStyle.radius).toBe(searchStyle.radius);
-  expect(Number.parseFloat(searchStyle.radius)).toBeGreaterThanOrEqual(searchStyle.height / 2);
+  // Brick rectangles: rounded, but never a pill — the radius stays below
+  // half the control height.
+  expect(Number.parseFloat(searchStyle.radius)).toBeGreaterThanOrEqual(8);
+  expect(Number.parseFloat(searchStyle.radius)).toBeLessThan(searchStyle.height / 2);
 
   await vocabularySelect.click();
   const firstOption = page.locator('[data-slot="select-item"]').first();
@@ -116,7 +119,9 @@ test('Vocabulary and Review share one desktop application system', async ({ page
   const exportBackground = await exportButton.evaluate((element) => getComputedStyle(element).backgroundColor);
   expect(exportStyle.height).toBe(40);
   expect(exportStyle.radius).toBe(searchStyle.radius);
-  expect(exportBackground).toBe('rgb(227, 111, 28)');
+  // This suite pins the theme to dark, where brick lightens its primary for
+  // contrast on the dark canvas (#D35A3C) — see --primary in .dark.
+  expect(exportBackground).toBe('rgb(211, 90, 60)');
 
   await openSidebarPage(page, 'Review');
   const reviewLayout = page.locator('[data-slot="page-layout"]');

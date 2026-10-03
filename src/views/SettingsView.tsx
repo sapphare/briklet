@@ -72,7 +72,10 @@ export default function SettingsView() {
     deleteLanguage,
     texts,
     vocabulary,
-    readingProgress,
+    // UI-only screen filters: a backup carries no view state, so importing
+    // keeps whatever the user has on screen (an unknown language is coerced
+    // back to 'all' by the views).
+    preferences,
     importState,
     resetData,
     flushNow
@@ -208,7 +211,7 @@ export default function SettingsView() {
   };
 
   const exportData = () => {
-    downloadBackup({ texts, vocabulary, languages, settings, readingProgress });
+    downloadBackup({ texts, vocabulary, languages, settings });
     addToast('Backup downloaded!');
   };
 
@@ -244,6 +247,7 @@ export default function SettingsView() {
           languages: data.languages,
           settings: data.settings,
           readingProgress: {},
+          preferences,
         });
         addToast('Backup imported successfully!');
       } catch {

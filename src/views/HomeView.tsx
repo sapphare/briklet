@@ -2,23 +2,22 @@ import { useMemo } from 'react';
 import { useApp } from '../context/AppContext';
 import { deriveHomeData, HomeContinueReading, HomeData, HomeRecent } from '../lib/home';
 import {
-  Home as HomeIcon,
   BookOpen,
   Brain,
+  CheckCircle2,
   ChevronRight,
   Globe,
+  Layers,
   Plus,
+  TrendingUp,
   Upload,
 } from 'lucide-react';
 import { Button } from '../components/ui/button';
-import { Badge } from '../components/ui/badge';
 import { Progress } from '../components/ui/progress';
 import { cn } from '../lib/utils';
-import { statusDotColors } from '../lib/status';
 import { Placeholder, formatLabel } from '../components/LibraryCard';
 import UserGuide from '../components/UserGuide';
 import PageLayout from '../components/PageLayout';
-import PageHeader from '../components/PageHeader';
 import { motion } from 'motion/react';
 
 interface HomeViewProps {
@@ -28,6 +27,20 @@ interface HomeViewProps {
   onAddText: () => void;
   onImportBook: () => void;
 }
+
+/**
+ * Typography system — three deliberate roles, used consistently:
+ *   display  Space Grotesk (font-heading) — page/section/content titles
+ *   mono     JetBrains Mono (font-mono)   — eyebrows, metadata, counts, actions
+ *   sans     Geist                        — descriptions, excerpts, supporting copy
+ */
+
+/** One shared recipe for dashboard actions, so LIBRARY / REVIEW / Continue
+ *  Reading / Start Review all read as the same component family. */
+const actionClass = 'h-10 gap-2 font-mono text-xs font-bold uppercase tracking-wider';
+
+/** Mono metadata label — the technical voice of the interface. */
+const metaClass = 'font-mono text-[10px] font-bold uppercase tracking-[0.15em] text-muted-foreground';
 
 export default function HomeView({
   onOpenText,
@@ -49,10 +62,30 @@ export default function HomeView({
 
   return (
     <PageLayout className="lg:space-y-8">
-      <PageHeader icon={HomeIcon} title="Home" subtitle="Your reading and learning overview." />
-      <div className="space-y-1">
-        <h2 className="text-2xl font-semibold tracking-tight-apple md:text-3xl">{data.greeting}</h2>
-        <p className="text-base text-muted-foreground">Continue where you left off.</p>
+      {/* Header — no container: spacing and alignment define the section.
+          Mono eyebrow, display title, mono subtitle, actions on the right. */}
+      <div className="flex flex-col justify-between gap-5 sm:flex-row sm:items-end">
+        <div className="space-y-1.5">
+          <p className="font-mono text-xs font-bold uppercase tracking-[0.2em] text-primary">
+            {data.greeting}
+          </p>
+          <h1 className="font-heading text-3xl font-bold uppercase leading-[1.05] tracking-tight sm:text-4xl">
+            Briklet Dashboard
+          </h1>
+          <p className="font-mono text-xs text-muted-foreground">
+            Continue reading where you left off or review due flashcards
+          </p>
+        </div>
+
+        <div className="flex shrink-0 flex-wrap items-center gap-2.5">
+          <Button variant="outline" onClick={onViewAll} className={actionClass}>
+            Library ({texts.length})
+          </Button>
+          <Button onClick={onStartReview} disabled={data.dueCount === 0} className={actionClass}>
+            <Brain className="size-3.5" />
+            Review ({data.dueCount})
+          </Button>
+        </div>
       </div>
 
       {data.hasTexts ? (
@@ -64,7 +97,7 @@ export default function HomeView({
             />
           )}
           {data.dueCount > 0 && (
-            <ReviewDueCard dueCount={data.dueCount} onStartReview={onStartReview} />
+            <ReviewDueStrip dueCount={data.dueCount} onStartReview={onStartReview} />
           )}
           <RecentlyOpenedSection recent={data.recent} onOpenText={onOpenText} onViewAll={onViewAll} />
           <ProgressSection data={data} />
@@ -83,71 +116,60 @@ export default function HomeView({
 }
 
 /**
- * Continue Reading — one component, two deliberate presentations: a wide
- * horizontal card on desktop (cover column left, details + progress + CTA
- * right) that stacks into a full-width mobile card with the cover on top and
- * a full-width touch CTA.
+ * Continue Reading — the one large card on the page (it is the primary
+ * interactive object). A compact decorative panel, then a measured content
+ * column: mono metadata, display title, supporting copy, and a progress bar
+ * that sits directly beside its CTA instead of stretching to the far edge.
  */
 function ContinueReadingCard({ item, onOpen }: { item: HomeContinueReading; onOpen: () => void }) {
   const { text, progress, langName } = item;
   const label = formatLabel(text.format);
-  const authorLabel = text.author ? `${text.author} · ${langName}` : langName;
 
   return (
-    <div className="overflow-hidden rounded-xl border border-hairline bg-card ring-1 ring-foreground/10">
-      <div className="flex flex-col md:flex-row">
-        {/* Media: full-width strip on mobile, fixed cover column on desktop */}
+    <div data-slot="continue-reading" className="overflow-hidden rounded-xl border border-hairline bg-card ring-1 ring-foreground/10">
+      <div className="flex flex-col sm:flex-row">
+        {/* Decorative panel: compact 240px column on desktop, thin strip on phones. */}
         {text.coverUrl ? (
           <img
             src={text.coverUrl}
             alt={`${text.title} cover`}
-            className="h-44 w-full object-cover md:h-52 md:w-52 md:shrink-0"
+            className="h-28 w-full object-cover sm:h-auto sm:w-60 sm:shrink-0"
           />
         ) : (
-          <Placeholder label={label} className="h-44 w-full md:h-52 md:w-52 md:shrink-0" />
+          <Placeholder label={label} className="h-28 w-full sm:h-auto sm:w-60 sm:shrink-0" />
         )}
 
-        <div className="flex min-w-0 flex-1 flex-col gap-4 p-5 md:p-6">
-          <div className="flex items-center gap-1.5">
-            <Badge variant="outline" className="gap-1 rounded-full border-hairline">
-              <Globe className="h-3 w-3" />
+        <div className="flex min-w-0 flex-1 flex-col gap-3 p-5 md:p-6">
+          {/* Metadata — language and format, each stated exactly once. */}
+          <div className={cn('flex items-center gap-2', metaClass)}>
+            <span className="flex items-center gap-1.5">
+              <Globe className="size-3" />
               {langName}
-            </Badge>
-            <Badge variant="outline" className="rounded-full border-hairline text-[10px] uppercase text-muted-foreground">
-              {label}
-            </Badge>
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>{label}</span>
           </div>
 
-          <div className="min-w-0">
-            <h3 className="line-clamp-2 text-xl font-semibold tracking-tight-apple md:text-2xl">
-              {text.title}
-            </h3>
-            <p className="mt-1 truncate text-sm text-muted-foreground">{authorLabel}</p>
-          </div>
+          {/* Content title — display family. */}
+          <h3 className="line-clamp-2 font-heading text-xl font-semibold leading-tight tracking-tight md:text-2xl">
+            {text.title}
+          </h3>
 
-          <div className="mt-auto space-y-3">
-            {/* Desktop: the bar and the CTA share one row */}
-            <div className="hidden items-end justify-between gap-4 md:flex">
-              <div className="min-w-0 flex-1 space-y-1.5">
-                <div className="flex justify-between text-xs font-medium text-muted-foreground">
-                  <span>{progress}% read</span>
-                </div>
-                <Progress value={progress} className="[&_[data-slot=progress-track]]:h-1.5" />
-              </div>
-              <Button onClick={onOpen} className="h-10 shrink-0 gap-2">
-                <BookOpen className="h-4 w-4" />
-                Continue Reading
-              </Button>
-            </div>
-            {/* Mobile: full-width CTA stacked under the bar */}
-            <div className="space-y-1.5 md:hidden">
-              <div className="flex justify-between text-xs font-medium text-muted-foreground">
-                <span>{progress}% read</span>
-              </div>
+          {/* Supporting copy — readable sans (author only; the language is
+              already in the metadata row, so it is never repeated). */}
+          {text.author && (
+            <p className="truncate text-sm text-muted-foreground">{text.author}</p>
+          )}
+
+          {/* The progress read-out and its CTA span the whole content column:
+              the bar fills the space, the button anchors the right edge. */}
+          <div className="mt-auto flex flex-col gap-3 sm:flex-row sm:items-end sm:gap-6">
+            <div className="min-w-0 flex-1 space-y-1.5">
+              <span className={cn('block', metaClass)}>{progress}% read</span>
               <Progress value={progress} className="[&_[data-slot=progress-track]]:h-1.5" />
             </div>
-            <Button onClick={onOpen} className="h-11 w-full gap-2 md:hidden">
-              <BookOpen className="h-4 w-4" />
+            <Button onClick={onOpen} className={cn(actionClass, 'w-full shrink-0 sm:w-auto')}>
+              <BookOpen className="size-3.5" />
               Continue Reading
             </Button>
           </div>
@@ -158,35 +180,25 @@ function ContinueReadingCard({ item, onOpen }: { item: HomeContinueReading; onOp
 }
 
 /**
- * Review Due — compact. Mobile keeps the label to "Review" + "words due";
- * desktop says "Review Due" + "words ready". Never the full Review settings
- * screen — just the count and one action.
+ * Review Due — a compact strip (~96px on desktop), not another hero card:
+ * brain icon, display title, mono count, one action.
  */
-function ReviewDueCard({ dueCount, onStartReview }: { dueCount: number; onStartReview: () => void }) {
+function ReviewDueStrip({ dueCount, onStartReview }: { dueCount: number; onStartReview: () => void }) {
   return (
-    <div className="rounded-xl border border-hairline bg-card ring-1 ring-foreground/10">
-      <div className="flex flex-col gap-3 p-5 md:flex-row md:items-center md:justify-between">
-        <div className="flex min-w-0 items-center gap-3">
-          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-primary/10">
-            <Brain className="h-5 w-5 text-primary" />
-          </div>
-          <div className="min-w-0">
-            <h3 className="text-lg font-semibold tracking-tight-apple">
-              <span className="md:hidden">Review</span>
-              <span className="hidden md:inline">Review Due</span>
-            </h3>
-            <p className="text-sm text-muted-foreground">
-              <span className="font-semibold tabular-nums text-foreground">{dueCount}</span>{' '}
-              <span className="md:hidden">words due</span>
-              <span className="hidden md:inline">words ready</span>
-            </p>
-          </div>
+    <div className="flex flex-col gap-4 rounded-xl border border-hairline bg-card px-5 py-5 sm:flex-row sm:items-center sm:justify-between sm:py-6">
+      <div className="flex min-w-0 items-center gap-3">
+        <Brain className="size-5 shrink-0 text-primary" />
+        <div className="min-w-0">
+          <h3 className="font-heading text-base font-bold tracking-tight">Review Due</h3>
+          <p className={cn('mt-0.5', metaClass)}>
+            <span className="tabular-nums text-foreground">{dueCount}</span> words ready
+          </p>
         </div>
-        <Button onClick={onStartReview} className="h-11 w-full shrink-0 gap-2 md:h-10 md:w-auto">
-          <Brain className="h-4 w-4" />
-          Start Review
-        </Button>
       </div>
+      <Button onClick={onStartReview} className={cn(actionClass, 'w-full sm:w-auto')}>
+        <Brain className="size-3.5" />
+        Start Review
+      </Button>
     </div>
   );
 }
@@ -208,26 +220,31 @@ function RecentlyOpenedSection({
   return (
     <section className="space-y-3">
       <div className="flex items-center justify-between gap-4">
-        <h3 className="text-lg font-semibold tracking-tight-apple">Recently Opened</h3>
+        <h3 className="font-heading text-base font-bold tracking-tight">Recently Opened</h3>
         {recent.length > 0 && (
-          <Button variant="ghost" size="sm" onClick={onViewAll} className="gap-0.5 text-primary hover:text-primary">
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={onViewAll}
+            className="gap-0.5 font-mono text-[10px] font-bold uppercase tracking-[0.15em] text-primary hover:text-primary"
+          >
             View all
-            <ChevronRight className="h-4 w-4" />
+            <ChevronRight className="size-3.5" />
           </Button>
         )}
       </div>
 
       {recent.length === 0 ? (
-        <div className="rounded-2xl border border-hairline bg-card p-6 text-center">
+        <div className="rounded-xl border border-hairline bg-card p-6 text-center">
           <p className="text-sm text-muted-foreground">Your recently opened texts will appear here.</p>
-          <Button variant="outline" onClick={onViewAll} className="mt-3 h-11 gap-2 md:h-10">
-            <BookOpen className="h-4 w-4" />
+          <Button variant="outline" onClick={onViewAll} className={cn(actionClass, 'mt-3')}>
+            <BookOpen className="size-3.5" />
             Browse Library
           </Button>
         </div>
       ) : (
         <>
-          <div className="hidden grid-cols-3 gap-4 md:grid lg:gap-6">
+          <div className="hidden grid-cols-3 gap-4 md:grid">
             {recent.slice(0, 3).map(r => (
               <RecentCard key={r.text.id} item={r} onOpen={() => onOpenText(r.text.id)} />
             ))}
@@ -262,12 +279,12 @@ function RecentCard({ item, onOpen, className }: { item: HomeRecent; onOpen: () 
       )}
     >
       {text.coverUrl ? (
-        <img src={text.coverUrl} alt={`${text.title} cover`} loading="lazy" className="h-28 w-full object-cover" />
+        <img src={text.coverUrl} alt={`${text.title} cover`} loading="lazy" className="h-24 w-full object-cover" />
       ) : (
-        <Placeholder label={formatLabel(text.format)} className="h-28 w-full" />
+        <Placeholder label={formatLabel(text.format)} className="h-24 w-full" />
       )}
-      <div className="space-y-0.5 p-3">
-        <p className="line-clamp-1 text-sm font-semibold tracking-tight-apple">{text.title}</p>
+      <div className="space-y-1 p-3">
+        <p className="line-clamp-1 font-heading text-sm font-semibold tracking-tight">{text.title}</p>
         <p className="truncate text-xs text-muted-foreground">{authorLabel}</p>
       </div>
     </button>
@@ -275,45 +292,56 @@ function RecentCard({ item, onOpen, className }: { item: HomeRecent; onOpen: () 
 }
 
 /**
- * Your progress — the same three numbers everywhere; desktop shows a stat card
- * with three cells, mobile a compact wrapped row (the Vocabulary-page pattern).
+ * Your progress — three compact stat cards: tinted icon chip, mono label,
+ * mono value. Colors stay on the canonical ladder (lib/status.ts): the
+ * learning metric keeps the Familiar orange it has always used (it aggregates
+ * learning-1/2/3), known is the canonical green, the total uses brick primary.
  */
 function ProgressSection({ data }: { data: HomeData }) {
   const stats = [
-    { label: 'words', value: data.totalWords, dot: null as string | null },
-    { label: 'learning', value: data.learningCount, dot: statusDotColors['learning-1'] },
-    { label: 'known', value: data.knownCount, dot: statusDotColors['known'] },
+    {
+      label: 'Total Words',
+      value: data.totalWords,
+      icon: Layers,
+      chip: 'bg-primary/10 text-primary',
+      valueClass: 'text-foreground',
+    },
+    {
+      label: 'In Learning',
+      value: data.learningCount,
+      icon: TrendingUp,
+      chip: 'bg-[#E36F1C]/10 text-[#E36F1C]',
+      valueClass: 'text-[#E36F1C]',
+    },
+    {
+      label: 'Known Words',
+      value: data.knownCount,
+      icon: CheckCircle2,
+      chip: 'bg-green-500/10 text-green-500',
+      valueClass: 'text-green-500',
+    },
   ];
 
   return (
-    <section className="space-y-2">
-      <h3 className="text-base font-semibold tracking-tight-apple">Your progress</h3>
-      <div className="hidden grid-cols-3 divide-x divide-border/50 overflow-hidden rounded-2xl border border-hairline bg-card ring-1 ring-foreground/10 md:grid">
+    <section className="space-y-3">
+      <h3 className="font-heading text-base font-bold tracking-tight">Your progress</h3>
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 sm:gap-4">
         {stats.map(s => (
-          <div key={s.label} className="flex flex-col items-center gap-1 px-4 py-4">
-            <span className="text-2xl font-semibold tabular-nums tracking-tight-apple">{s.value}</span>
-            <span className="flex items-center gap-1.5 text-sm text-muted-foreground">
-              {s.dot && <span className={cn('h-2 w-2 rounded-full', s.dot)} />}
-              {s.label}
+          <div
+            key={s.label}
+            className="flex items-center gap-3.5 rounded-2xl border border-hairline bg-card px-5 py-4 ring-1 ring-foreground/10"
+          >
+            <span className={cn('flex size-11 shrink-0 items-center justify-center rounded-full', s.chip)}>
+              <s.icon className="size-5" />
             </span>
+            <div className="min-w-0">
+              <p className={metaClass}>{s.label}</p>
+              <p className={cn('font-mono text-2xl font-bold tabular-nums tracking-tight', s.valueClass)}>
+                {s.value}
+              </p>
+            </div>
           </div>
         ))}
-      </div>
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-sm md:hidden">
-        <span className="text-foreground">
-          <span className="font-semibold tabular-nums">{data.totalWords}</span>{' '}
-          <span className="text-muted-foreground">words</span>
-        </span>{' '}
-        <span className="flex items-center gap-1.5">
-          <span className={cn('h-2 w-2 rounded-full', statusDotColors['learning-1'])} />
-          <span className="font-semibold tabular-nums">{data.learningCount}</span>{' '}
-          <span className="text-muted-foreground">learning</span>
-        </span>{' '}
-        <span className="flex items-center gap-1.5">
-          <span className={cn('h-2 w-2 rounded-full', statusDotColors['known'])} />
-          <span className="font-semibold tabular-nums">{data.knownCount}</span>{' '}
-          <span className="text-muted-foreground">known</span>
-        </span>
       </div>
     </section>
   );
@@ -335,18 +363,18 @@ function EmptyState({ onAddText, onImportBook }: { onAddText: () => void; onImpo
         <BookOpen className="h-10 w-10 text-muted-foreground" />
       </div>
       <div className="space-y-2">
-        <h3 className="text-2xl font-semibold tracking-tight-apple">Start learning through texts</h3>
+        <h3 className="font-heading text-2xl font-bold tracking-tight">Start learning through texts</h3>
         <p className="mx-auto max-w-sm text-base text-muted-foreground">
           Add something you actually want to read.
         </p>
       </div>
       <div className="flex w-full max-w-xs flex-col gap-3 pt-2 md:w-auto md:max-w-none md:flex-row">
         <Button variant="outline" onClick={onImportBook} className="h-12 w-full gap-2 md:w-auto md:px-6">
-          <Upload className="h-4 w-4" />
+          <Upload className="size-4" />
           Import a Book
         </Button>
         <Button onClick={onAddText} className="h-12 w-full gap-2 md:w-auto md:px-6">
-          <Plus className="h-4 w-4" />
+          <Plus className="size-4" />
           Add a Text
         </Button>
       </div>

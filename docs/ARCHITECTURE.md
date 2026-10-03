@@ -15,13 +15,12 @@ first time they appear.
 
 ## 0. Reading this document
 
-Three companion documents live in `agent-instructions/`:
+Two maintainer documents live in `agent-instructions/`:
 
 | File | What it is |
 |---|---|
 | `HANDOFF.md` | The change log + operational notes. Every feature/bug/decision is logged there with its date and how it was validated. |
 | `GUIDELINES.md` | The coding conventions the project follows (think first, simple solutions, surgical changes). |
-| `DESIGN.md` | The Apple-inspired design analysis (cream/orange palette, pill controls, frosted glass). |
 
 This document is the "how it's built" reference. If you want to know **why a
 specific decision was made**, check the handoff; if you want to know **how a
@@ -132,7 +131,7 @@ If you are new to this stack, here are the few concepts you need:
 | Utility libs | **date-fns**, **uuid**, **DOMPurify**, **clsx**/**tailwind-merge** | Dates, IDs, HTML sanitization (security), class merging. |
 | File archives | **@zip.js/zip.js** | Read EPUB files (which are zips). |
 | PWA | **vite-plugin-pwa** | Offline support + auto-updates in the web build (skipped in the macOS shell). |
-| Testing | 11 Node test suites in `scripts/` | No test framework — plain assertions, run with `npm test`. |
+| Testing | 13 Node logic suites in `scripts/` + Playwright UI tests in `tests/ui/` | Logic suites use plain assertions; browser regressions use Playwright. |
 | Icons | **lucide-react** | A consistent icon set. |
 
 **Notable:** there is no backend, no database server, no auth. All storage is
@@ -190,8 +189,11 @@ local to the device (see §6).
 │       ├── backup.ts           │   JSON backup download / tracking
 │       ├── sampleTexts.ts      │   pre-installed public-domain samples
 │       └── utils.ts            │   cn() (clsx + tailwind-merge)
-├── public/                     ← static assets (icons, fonts)
-├── scripts/                    ← 11 Node test suites + build helpers
+├── public/                     ← static assets shipped with the web app
+├── assets/brand/               ← source brand artwork used for packaging
+├── scripts/                    ← 13 Node logic test suites + helpers
+├── tests/ui/                   ← Playwright browser regression tests
+├── tools/                      ← maintainer utilities (sharing + icon generation)
 ├── android/                    ← Capacitor Android project (Gradle)
 ├── macos/                      ← pywebview shell + data store + packaging
 │   ├── app.py                  │   WKWebView window + local HTTP + bridge
@@ -200,7 +202,7 @@ local to the device (see §6).
 │   └── Briklet.spec            │   PyInstaller packaging spec
 ├── docs/ARCHITECTURE.md        ← this document
 └── agent-instructions/         ← HANDOFF.md (change log), GUIDELINES.md,
-                                   DESIGN.md, CLEANUP.md
+                                   and AGENTS.md (repository conventions)
 ```
 
 ---
@@ -688,7 +690,7 @@ SHA-256 byte-identity across web dist, APK assets, and DMG webdist.
 
 ## 16. Testing & QA
 
-### Unit tests (`npm test` — 11 suites, plain Node assertions)
+### Unit tests (`npm test` — 13 suites, plain Node assertions)
 
 | Suite | Covers |
 |---|---|

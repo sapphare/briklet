@@ -1,13 +1,16 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { useApp } from '../context/AppContext';
 import { Button } from '../components/ui/button';
-import { motion, AnimatePresence } from 'motion/react';
+import { AnimatePresence } from 'motion/react';
 import { 
   ChevronLeft, 
   Settings2, 
   Type, 
   AlignLeft, 
   Search,
+  Copy,
+  Scissors,
+  X,
 } from 'lucide-react';
 import { 
   Popover, 
@@ -17,25 +20,33 @@ import {
 import { Slider } from '../components/ui/slider';
 import { Switch } from '../components/ui/switch';
 import { Label } from '../components/ui/label';
-import { Badge } from '../components/ui/badge';
 import { cn } from '../lib/utils';
 import { LearningStatus } from '../types';
-import { statusLabels, statusColorsReading } from '../lib/status';
-import { resolveTranslation } from '../lib/vocab';
+import { statusColorsReading } from '../lib/status';
 import { findPhraseMatches } from '../lib/phrases';
 import { isRtlLanguage } from '../lib/rtl';
+import { canHover } from '../lib/pointer';
 import { findMatches } from '../lib/search';
 import WordAnnotationDialog from '../components/WordAnnotationDialog';
 import ChapterReader from '../components/ChapterReader';
 import ReaderSearch from '../components/ReaderSearch';
-import AnnotationImage from '../components/AnnotationImage';
 import { useWordTap } from '../components/useWordTap';
 import WordStatusArc, { type StatusArcAnchor } from '../components/WordStatusArc';
+import WordInfoPopup, { type WordInfoAnchor } from '../components/WordInfoPopup';
+import { elementAtTextOffset, firstVisibleWordElement, scrollElementToTop, textOffsetOf } from '../lib/readingAnchor';
 
 interface ReadingViewProps {
   textId: string;
   onBack: () => void;
 }
+
+/** Character offset of the word at the top of the scroll container — the
+    stable anchor saved with the reading position (see lib/readingAnchor.ts). */
+const tokenAnchor = (scroller: HTMLElement | null, container: HTMLElement | null): number | undefined => {
+  if (!scroller || !container) return undefined;
+  const el = firstVisibleWordElement(scroller, container, 'span[data-start]');
+  return el ? textOffsetOf(container, el) : undefined;
+};
 
 export default function ReadingView({ textId, onBack }: ReadingViewProps) {
   const { texts, vocabulary, saveWord, languages, settings, updateSettings, readingProgress, saveReadingProgress } = useApp();
@@ -51,6 +62,10 @@ export default function ReadingView({ textId, onBack }: ReadingViewProps) {
   const [hoverIntent, setHoverIntent] = useState(false);
   const hoverIntentTimerRef = useRef<number | null>(null);
   const [isAnnotationOpen, setIsAnnotationOpen] = useState(false);
+  // Touch has no hover: tapping an annotated word opens the compact info card
+  // the desktop gets on hover; the card is tapped again to open the editor.
+  const [mobileInfo, setMobileInfo] = useState<{ word: string; anchor: WordInfoAnchor } | null>(null);
+  const lastTapAnchorRef = useRef<WordInfoAnchor | null>(null);
 
   // Long-press quick-status menu (touch-friendly)
   const [quickMenu, setQuickMenu] = useState<{ word: string; anchor: StatusArcAnchor } | null>(null);
@@ -73,10 +88,30 @@ export default function ReadingView({ textId, onBack }: ReadingViewProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [searchActive, setSearchActive] = useState(0);
 
+  // Copy mode (mobile): enables drag-selection of text for copy/annotate
+  const [copyMode, setCopyMode] = useState(false);
+  const [copySelection, setCopySelection] = useState<{ text: string; rect: DOMRect } | null>(null);
+  const copyDragAnchorRef = useRef<{ runStart: number; runEnd: number } | null>(null);
+  const copyDragStartRef = useRef<{ x: number; y: number } | null>(null);
+
   // Resume position (token mode): restore + report scroll with a light debounce.
   const tokenScrollRef = useRef<HTMLDivElement>(null);
   const tokenScrollTimerRef = useRef<number | null>(null);
+  // Last position reported by the scroll debounce. The unmount save falls back
+  // to it when the DOM is already detached (at which point the refs give no
+  // layout, so measuring would save a bogus "end of text" anchor and clobber
+  // the position the user actually stopped at).
+  const lastTokenPosRef = useRef<{ scrollTop: number; anchor?: number } | null>(null);
   const progress = readingProgress[textId];
+
+  /** The position to persist right now: measured while the reader is still
+      attached, otherwise the last debounced reading. */
+  const tokenPosition = (): { scrollTop: number; anchor?: number } | null => {
+    const scroller = tokenScrollRef.current;
+    const container = tokenContentRef.current;
+    if (!scroller || !container || !scroller.isConnected) return lastTokenPosRef.current;
+    return { scrollTop: scroller.scrollTop, anchor: tokenAnchor(scroller, container) };
+  };
 
   useEffect(() => {
     if (!text) return;
@@ -141,11 +176,26 @@ export default function ReadingView({ textId, onBack }: ReadingViewProps) {
   // is only needed for plain pasted texts.
   const hasChapters = !!text.chapters?.length;
 
-  // Token mode: restore saved scroll once the token view is mounted.
+  // Token mode: restore the saved position once the token view is mounted.
+  // The character anchor wins (survives font/viewport changes); raw scrollTop
+  // is the fallback for positions saved before anchors existed.
   useEffect(() => {
-    if (!hasChapters && progress?.chapterIndex === -1 && progress.scrollTop) {
-      tokenScrollRef.current?.scrollTo({ top: progress.scrollTop });
+    if (hasChapters) return;
+    const scroller = tokenScrollRef.current;
+    const container = tokenContentRef.current;
+    if (!scroller || !container || progress?.chapterIndex !== -1) return;
+    if (progress.anchor != null) {
+      // The anchor is the first visible word — i.e. the START of the line the
+      // user stopped on. Bringing that word to the top of the viewport restores
+      // the line; after a reflow the line may begin a few words earlier, so the
+      // reader can land a little BEFORE the anchor but never past it.
+      const el = elementAtTextOffset(container, progress.anchor, 'span[data-start]');
+      if (el) {
+        scrollElementToTop(scroller, el);
+        return;
+      }
     }
+    if (progress.scrollTop) scroller.scrollTo({ top: progress.scrollTop });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasChapters]);
 
@@ -154,7 +204,8 @@ export default function ReadingView({ textId, onBack }: ReadingViewProps) {
     return () => {
       if (tokenScrollTimerRef.current !== null) window.clearTimeout(tokenScrollTimerRef.current);
       if (!hasChapters) {
-        saveReadingProgress(text.id, -1, tokenScrollRef.current?.scrollTop ?? 0);
+        const pos = tokenPosition();
+        if (pos) saveReadingProgress(text.id, -1, pos.scrollTop, undefined, pos.anchor);
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -295,7 +346,7 @@ export default function ReadingView({ textId, onBack }: ReadingViewProps) {
     setSearchActive(0);
   };
 
-  const handleWordClick = (word: string) => {
+  const handleWordClick = (word: string, isTouch = false) => {
     setQuickMenu(null);
     // Drop the hover tooltip too — once the annotation dialog covers the word,
     // mouseleave never fires, so it would stay pinned (floating over the dialog).
@@ -305,6 +356,15 @@ export default function ReadingView({ textId, onBack }: ReadingViewProps) {
       window.clearTimeout(hoverIntentTimerRef.current);
       hoverIntentTimerRef.current = null;
     }
+    // Touch devices have no hover, so a tap on an annotated word shows the same
+    // compact info popup (word, translation, parent, status) instead of jumping
+    // straight into the editor. Unannotated/ignored words keep the old behavior.
+    const annotation = vocabulary[`${word.toLowerCase()}_${text.language}`];
+    if (isTouch && annotation && annotation.status !== 'ignore' && lastTapAnchorRef.current) {
+      setMobileInfo({ word, anchor: lastTapAnchorRef.current });
+      return;
+    }
+    setMobileInfo(null);
     setSelectedWord(word);
     setIsAnnotationOpen(true);
   };
@@ -354,6 +414,7 @@ export default function ReadingView({ textId, onBack }: ReadingViewProps) {
     longPressStartRef.current = { x: e.clientX, y: e.clientY };
     longPressTimerRef.current = window.setTimeout(() => {
       const rect = target.getBoundingClientRect();
+      setMobileInfo(null);
       setQuickMenu({
         word,
         anchor: { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom },
@@ -422,6 +483,9 @@ export default function ReadingView({ textId, onBack }: ReadingViewProps) {
   };
 
   const handleContentPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    // A REAL mouse move (synthesized compatibility events after a tap do not
+    // produce pointermove) re-enables hover on hybrid touch+mouse devices.
+    if (e.pointerType !== 'touch') lastPointerWasTouchRef.current = false;
     if (!dragAnchorRef.current || !dragStartCoordsRef.current) return;
     if (Math.hypot(e.clientX - dragStartCoordsRef.current.x, e.clientY - dragStartCoordsRef.current.y) < 6) return;
     const under = document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null;
@@ -437,6 +501,77 @@ export default function ReadingView({ textId, onBack }: ReadingViewProps) {
     dragAnchorRef.current = null;
     dragStartCoordsRef.current = null;
     applySelection(0, null);
+  };
+
+  // --- Copy mode touch selection -------------------------------------------
+
+  const applyCopySelection = (lo: number, hi: number | null) => {
+    const container = tokenContentRef.current;
+    if (!container) return;
+    container.querySelectorAll<HTMLElement>('span[data-start]').forEach(el => {
+      const s = Number(el.dataset.start);
+      const e = Number(el.dataset.end);
+      el.classList.toggle('token-copy-selected', hi !== null && s <= hi && e >= lo);
+    });
+  };
+
+  const handleCopyPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!copyMode || e.pointerType !== 'touch') return;
+    const el = e.target instanceof Element
+      ? e.target.closest('span[data-start]') as HTMLElement | null
+      : null;
+    if (!el) return;
+    copyDragAnchorRef.current = { runStart: Number(el.dataset.start), runEnd: Number(el.dataset.end) };
+    copyDragStartRef.current = { x: e.clientX, y: e.clientY };
+    // Prevent the normal word tap handler from firing
+    suppressClickRef.current = true;
+  };
+
+  const handleCopyPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!copyMode || !copyDragAnchorRef.current || !copyDragStartRef.current) return;
+    if (Math.hypot(e.clientX - copyDragStartRef.current.x, e.clientY - copyDragStartRef.current.y) < 6) return;
+    const under = document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null;
+    const el = under?.closest?.('span[data-start]') as HTMLElement | null;
+    if (!el) return;
+    const anchor = copyDragAnchorRef.current;
+    applyCopySelection(Math.min(anchor.runStart, Number(el.dataset.start)), Math.max(anchor.runEnd, Number(el.dataset.end)));
+  };
+
+  const handleCopyPointerUp = () => {
+    if (!copyMode) return;
+    const container = tokenContentRef.current;
+    if (!container) return;
+    // Find selected spans and build the text
+    const selectedSpans = container.querySelectorAll<HTMLElement>('span.token-copy-selected');
+    if (selectedSpans.length > 0) {
+      let text = '';
+      let firstRect: DOMRect | null = null;
+      let lastRect: DOMRect | null = null;
+      selectedSpans.forEach((span, i) => {
+        text += span.textContent || '';
+        const rect = span.getBoundingClientRect();
+        if (i === 0) firstRect = rect;
+        lastRect = rect;
+      });
+      if (firstRect && lastRect) {
+        const combinedRect = new DOMRect(
+          firstRect.left,
+          firstRect.top,
+          lastRect.right - firstRect.left,
+          Math.max(firstRect.height, lastRect.height)
+        );
+        setCopySelection({ text: text.trim(), rect: combinedRect });
+      }
+    }
+    applyCopySelection(0, null);
+    copyDragAnchorRef.current = null;
+    copyDragStartRef.current = null;
+  };
+
+  const handleCopyPointerCancel = () => {
+    copyDragAnchorRef.current = null;
+    copyDragStartRef.current = null;
+    applyCopySelection(0, null);
   };
 
   // Rendered token stream, memoized so hover state changes DON'T re-render the
@@ -459,11 +594,15 @@ export default function ReadingView({ textId, onBack }: ReadingViewProps) {
           <span
             data-start={run.start}
             data-end={run.end}
-            onClick={() => {
+            onClick={(e) => {
               if (suppressClickRef.current) {
                 suppressClickRef.current = false;
                 return;
               }
+              // Capture the word's box now (the tap may be deferred for the
+              // double-tap window) so the info popup can anchor to it.
+              const rect = e.currentTarget.getBoundingClientRect();
+              lastTapAnchorRef.current = { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
               handleWordTap(
                 word,
                 lastPointerWasTouchRef.current || window.matchMedia('(pointer: coarse)').matches,
@@ -476,6 +615,10 @@ export default function ReadingView({ textId, onBack }: ReadingViewProps) {
             onPointerCancel={handleWordPointerUp}
             onPointerLeave={handleWordPointerUp}
             onMouseEnter={(e) => {
+              // Touch devices get the tap info card instead: a tap makes the
+              // browser fire a synthesized mouseenter, which would otherwise
+              // open the desktop hover tooltip on top of it.
+              if (lastPointerWasTouchRef.current || !canHover()) return;
               setHoveredWord({ word, index: run.start, el: e.currentTarget });
               setHoverIntent(false);
               if (hoverIntentTimerRef.current !== null) {
@@ -521,6 +664,9 @@ export default function ReadingView({ textId, onBack }: ReadingViewProps) {
   const hoverShown = hoveredAnnotation && hoveredAnnotation.status !== 'ignore'
     ? hoveredAnnotation
     : undefined;
+  const mobileAnnotation = mobileInfo
+    ? vocabulary[`${mobileInfo.word.toLowerCase()}_${text.language}`]
+    : undefined;
   // Only read layout when the tooltip will actually render — a rect read on a
   // huge DOM forces a full layout pass, so skip it for unannotated words
   // (the common case in a fresh book). Memoized + gated on the hover intent so
@@ -533,8 +679,8 @@ export default function ReadingView({ textId, onBack }: ReadingViewProps) {
 
   return (
     <div className="flex flex-col h-full bg-background">
-      {/* Reading Header - Frosted Glass */}
-      <div className="app-top-bar border-b border-hairline bg-background/80 frosted-glass px-2 sm:px-6 flex items-center justify-between gap-1 sticky top-0 z-20">
+      {/* Reading Header */}
+      <div className="app-top-bar border-b border-hairline bg-background px-2 sm:px-6 flex items-center justify-between gap-1 sticky top-0 z-20">
         <div className="flex min-w-0 flex-1 items-center gap-1 sm:gap-4">
           <Button variant="ghost" onClick={onBack} className="shrink-0 gap-2 px-2 sm:px-4" aria-label="Back to library">
             <ChevronLeft className="h-4 w-4" />
@@ -570,6 +716,24 @@ export default function ReadingView({ textId, onBack }: ReadingViewProps) {
               <Search className="h-4 w-4" />
             </Button>
           ))}
+          {/* Copy mode toggle (mobile only) */}
+          {!hasChapters && (
+            <Button
+              variant={copyMode ? 'default' : 'ghost'}
+              size="icon"
+              onClick={() => {
+                setCopyMode(v => !v);
+                if (!copyMode) {
+                  setCopySelection(null);
+                  applySelection(0, null);
+                }
+              }}
+              aria-label={copyMode ? 'Exit copy mode' : 'Enter copy mode'}
+              className="md:hidden"
+            >
+              <Copy className="h-4 w-4" />
+            </Button>
+          )}
           <Popover>
             <PopoverTrigger asChild>
               <Button variant="ghost" size="icon" aria-label="Display settings">
@@ -672,9 +836,10 @@ export default function ReadingView({ textId, onBack }: ReadingViewProps) {
             settings={settings}
             initialChapterIndex={progress?.chapterIndex ?? 0}
             initialScrollTop={progress?.scrollTop}
+            initialAnchor={progress?.anchor}
             initialPageIndex={progress?.pageIndex}
-            onProgress={(chapterIndex, scrollTop, pageIndex) =>
-              saveReadingProgress(text.id, chapterIndex, scrollTop, pageIndex)
+            onProgress={(chapterIndex, scrollTop, pageIndex, anchor) =>
+              saveReadingProgress(text.id, chapterIndex, scrollTop, pageIndex, anchor)
             }
             onSaveWord={(word, language, annotation) =>
               saveWord(word, language, { ...annotation, sourceTextId: text.id })
@@ -684,21 +849,27 @@ export default function ReadingView({ textId, onBack }: ReadingViewProps) {
       ) : (
       <div
         ref={tokenScrollRef}
+        data-slot="reader-scroll"
         className="flex-1 overflow-auto p-3 sm:p-8 md:p-12 lg:p-16"
         onScroll={() => {
           setQuickMenu(null);
+          setMobileInfo(null);
           setHoveredWord(null);
           dragAnchorRef.current = null;
           dragStartCoordsRef.current = null;
           applySelection(0, null);
           if (tokenScrollTimerRef.current !== null) window.clearTimeout(tokenScrollTimerRef.current);
           tokenScrollTimerRef.current = window.setTimeout(() => {
-            saveReadingProgress(text.id, -1, tokenScrollRef.current?.scrollTop ?? 0);
+            const pos = tokenPosition();
+            if (!pos) return;
+            lastTokenPosRef.current = pos;
+            saveReadingProgress(text.id, -1, pos.scrollTop, undefined, pos.anchor);
           }, 400);
         }}
       >
         <div
           ref={tokenContentRef}
+          data-slot="reader-content"
           dir={isRtl ? 'rtl' : undefined}
           className="max-w-3xl mx-auto bg-card p-5 sm:p-8 md:p-12 rounded-2xl sm:rounded-3xl border border-hairline shadow-sm select-none"
           style={{ 
@@ -706,55 +877,47 @@ export default function ReadingView({ textId, onBack }: ReadingViewProps) {
             lineHeight: settings.lineHeight,
             fontFamily: 'serif'
           }}
-          onPointerDown={handleContentPointerDown}
-          onPointerMove={handleContentPointerMove}
-          onPointerUp={handleContentPointerUp}
-          onPointerCancel={handleContentPointerCancel}
-          onPointerLeave={handleContentPointerUp}
+          onPointerDown={copyMode ? handleCopyPointerDown : handleContentPointerDown}
+          onPointerMove={copyMode ? handleCopyPointerMove : handleContentPointerMove}
+          onPointerUp={copyMode ? handleCopyPointerUp : handleContentPointerUp}
+          onPointerCancel={copyMode ? handleCopyPointerCancel : handleContentPointerCancel}
+          onPointerLeave={copyMode ? handleCopyPointerCancel : handleContentPointerUp}
         >
           {tokenNodes}
         </div>
       </div>
       )}
 
-      {/* Hover tooltip (annotated, non-ignored words only) — rendered once,
-          outside the token stream, so hovering never re-renders the whole text.
-          Stable key: moving between adjacent words updates the tooltip in
-          place instead of re-running the enter/exit fade for every word. */}
+      {/* Info card — desktop hover tooltip and the same card on touch taps.
+          Rendered once, outside the token stream, so hovering never re-renders
+          the whole text. Stable key: moving between adjacent words updates the
+          card in place instead of re-running the enter/exit fade per word. */}
       <AnimatePresence>
         {hoveredWord && hoverIntent && hoverShown && hoverRect && (
-          <motion.div
+          <WordInfoPopup
             key="token-reader-tooltip"
-            initial={{ opacity: 0, y: 5, scale: 0.95 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 5, scale: 0.95 }}
-            transition={{ duration: 0.15 }}
-            className="fixed z-[100] w-52 -translate-x-1/2 -translate-y-full bg-card border border-hairline rounded-2xl shadow-xl p-3 text-sm pointer-events-none"
-            style={{ left: hoverRect.left + hoverRect.width / 2, top: hoverRect.top - 8 }}
-          >
-            <div className="font-bold border-b border-hairline pb-1 mb-1 truncate tracking-tight-apple">{hoverShown.word}</div>
-            {hoverShown.imageUrl && (
-              <AnnotationImage
-                url={hoverShown.imageUrl}
-                className="mb-2 h-24 w-full rounded-lg border border-hairline object-cover"
-              />
-            )}
-            <div className="text-primary font-medium line-clamp-2">{resolveTranslation(vocabulary, hoverShown)}</div>
-            {hoverShown.parentWord && (
-              <div className="text-[10px] text-muted-foreground mt-1 italic flex items-center gap-1">
-                <span className="opacity-60">Parent:</span>
-                <span className="font-medium text-foreground">{hoverShown.parentWord}</span>
-              </div>
-            )}
-            {/* 'new' words are the not-yet-seen default — no category badge to show */}
-            {hoverShown.status !== 'new' && (
-              <div className="mt-2 flex gap-1">
-                <Badge variant="outline" className={cn("text-[9px] px-1 py-0 h-4 rounded-full", statusColorsReading[hoverShown.status])}>
-                  {statusLabels[hoverShown.status]}
-                </Badge>
-              </div>
-            )}
-          </motion.div>
+            annotation={hoverShown}
+            vocabulary={vocabulary}
+            anchor={hoverRect}
+          />
+        )}
+      </AnimatePresence>
+      <AnimatePresence>
+        {mobileInfo && mobileAnnotation && (
+          <WordInfoPopup
+            key="token-reader-info"
+            interactive
+            annotation={mobileAnnotation}
+            vocabulary={vocabulary}
+            anchor={mobileInfo.anchor}
+            onActivate={() => {
+              const word = mobileInfo.word;
+              setMobileInfo(null);
+              setSelectedWord(word);
+              setIsAnnotationOpen(true);
+            }}
+            onDismiss={() => setMobileInfo(null)}
+          />
         )}
       </AnimatePresence>
 
@@ -772,6 +935,57 @@ export default function ReadingView({ textId, onBack }: ReadingViewProps) {
         onClose={() => setQuickMenu(null)}
       />
 
+      {/* Copy selection toolbar (mobile copy mode) */}
+      {copySelection && (
+        <div
+          className="fixed z-[100] flex items-center gap-1 bg-background border border-hairline rounded-lg shadow-xl p-1.5 pointer-events-auto"
+          style={{
+            left: Math.max(8, Math.min(copySelection.rect.left, window.innerWidth - 280)),
+            top: Math.max(8, copySelection.rect.top - 56),
+          }}
+        >
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            onClick={() => {
+              navigator.clipboard.writeText(copySelection.text);
+              setCopySelection(null);
+              setCopyMode(false);
+            }}
+            aria-label="Copy selected text"
+            className="h-8 w-8"
+          >
+            <Copy className="h-4 w-4" />
+          </Button>
+          <Button
+            variant="default"
+            size="icon-sm"
+            onClick={() => {
+              setSelectedWord(copySelection.text);
+              setIsAnnotationOpen(true);
+              setCopySelection(null);
+              setCopyMode(false);
+            }}
+            aria-label="Annotate selected text"
+            className="h-8 w-8"
+          >
+            <Scissors className="h-4 w-4" />
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            onClick={() => {
+              setCopySelection(null);
+              setCopyMode(false);
+            }}
+            aria-label="Dismiss"
+            className="h-8 w-8"
+          >
+            <X className="h-4 w-4" />
+          </Button>
+        </div>
+      )}
+
       {/* Annotation Dialog (shared with the chapter reader) */}
       <WordAnnotationDialog
         open={isAnnotationOpen}
@@ -782,6 +996,7 @@ export default function ReadingView({ textId, onBack }: ReadingViewProps) {
         language={text.language}
         contextLabel="from current text"
         sourceTextId={text.id}
+        texts={texts}
         onSave={(word, annotation) => {
           saveWord(word, text.language, { ...annotation, sourceTextId: text.id });
         }}

@@ -1,4 +1,4 @@
-import { Fragment, useState, useMemo } from 'react';
+import { Fragment, useEffect, useMemo, useState } from 'react';
 import { useApp } from '../context/AppContext';
 import { useToast } from '../App';
 import { 
@@ -28,6 +28,7 @@ import {
   DropdownMenuTrigger 
 } from '../components/ui/dropdown-menu';
 import {  Search,
+  ChevronDown,
   Download,
   Filter,
   MoreHorizontal,
@@ -50,13 +51,14 @@ import { Label } from '../components/ui/label';
 import { cn } from '../lib/utils';
 import { WordAnnotation, LearningStatus } from '../types';
 import { format } from 'date-fns';
-import { motion } from 'motion/react';
 import { statusColors, statusLabels, statusDotColors } from '../lib/status';
 import { isPhrase } from '../lib/phrases';
 import { resolveTranslation, parentWordKeys } from '../lib/vocab';
 import { isRtlLanguage } from '../lib/rtl';
 import PageHeader from '../components/PageHeader';
 import PageLayout from '../components/PageLayout';
+import { useIsDesktop } from '../components/useIsDesktop';
+import { safeLanguageFilter } from '../lib/preferences';
 import WordAnnotationDialog from '../components/WordAnnotationDialog';
 import {
   Dialog,
@@ -78,6 +80,11 @@ const STATUS_RANK: Record<LearningStatus, number> = {
   known: 4,
   ignore: 5,
 };
+
+/** Rows rendered per batch — a large vocabulary list mounts in chunks instead
+ *  of building every row up front (the page felt sluggish on phones, where
+ *  building the whole list at once blocks the first paint). */
+const PAGE_SIZE = 50;
 
 /** Row overflow menu — shared by the desktop table and the mobile list. */
 function RowActions({ item, onEdit }: { item: WordAnnotation; onEdit: (item: WordAnnotation) => void }) {
@@ -159,11 +166,16 @@ function SortButton({ label, sortKey, sortConfig, onSort }: {
 }
 
 export default function VocabularyView() {
-  const { vocabulary, languages, texts, saveWord, settings, updateSettings } = useApp();
+  const { vocabulary, languages, texts, saveWord, settings, updateSettings, preferences, updatePreferences } = useApp();
   const { addToast } = useToast();
+  // Transient: search text is deliberately NOT persisted.
   const [searchQuery, setSearchQuery] = useState('');
-  const [langFilter, setLangFilter] = useState<string>('all');
-  const [statusFilter, setStatusFilter] = useState<string>('all');
+  // Persisted, screen-specific filters (Vocabulary keeps its own language and
+  // status even while Library remembers a different language).
+  const langFilter = safeLanguageFilter(preferences.vocabularyLanguage, languages);
+  const statusFilter = preferences.vocabularyStatus;
+  const setLangFilter = (value: string) => updatePreferences({ vocabularyLanguage: value });
+  const setStatusFilter = (value: string) => updatePreferences({ vocabularyStatus: value });
   const [showIgnored, setShowIgnored] = useState(false);
   const [sortConfig, setSortConfig] = useState<SortConfig>(null);
   const [isAddDialogOpen, setIsAddDialogOpen] = useState(false);
@@ -174,23 +186,32 @@ export default function VocabularyView() {
   });
   // Row being edited via the overflow menu — opens the shared annotation dialog.
   const [editingEntry, setEditingEntry] = useState<{ word: string; language: string } | null>(null);
+  // Batched rendering — only the rows the user has actually asked for are built.
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+  const isDesktop = useIsDesktop();
 
   const vocabList = useMemo(() => Object.values(vocabulary), [vocabulary]);
+  const langNames = useMemo(
+    () => new Map(languages.map(l => [l.id, l.name])),
+    [languages],
+  );
 
-  // Summary strip counts (all vocabulary, not the filtered view). 'new' words
-  // are the not-yet-seen default state, not a category — they count toward the
-  // total but have no labeled bucket of their own. Parent/lemma entries are
-  // excluded from the counts when "hide parent words" is on (same as the list).
+  // Summary strip counts. 'new' words are the not-yet-seen default state, not a
+  // category — they count toward the total but have no labeled bucket of their
+  // own. Parent/lemma entries are excluded when "hide parent words" is on (same
+  // as the list), and the whole strip follows the Language filter so the
+  // numbers always describe the words currently in view.
   const summary = useMemo(() => {
     const parents = settings.hideParentWords ? parentWordKeys(vocabulary) : null;
-    const visible = parents
-      ? vocabList.filter(v => !parents.has(`${v.word.toLowerCase()}_${v.language}`))
-      : vocabList;
+    const visible = vocabList.filter(v =>
+      (langFilter === 'all' || v.language === langFilter) &&
+      (!parents || !parents.has(`${v.word.toLowerCase()}_${v.language}`)),
+    );
     const learning = visible.filter(v => v.status.startsWith('learning')).length;
     const known = visible.filter(v => v.status === 'known').length;
     const ignored = visible.filter(v => v.status === 'ignore').length;
     return { total: visible.length, learning, known, ignored };
-  }, [vocabList, settings.hideParentWords, vocabulary]);
+  }, [vocabList, settings.hideParentWords, vocabulary, langFilter]);
 
   const filteredVocab = useMemo(() => {
     const parents = settings.hideParentWords ? parentWordKeys(vocabulary) : null;
@@ -241,6 +262,17 @@ export default function VocabularyView() {
       return 0;
     });
   }, [vocabList, vocabulary, languages, searchQuery, langFilter, statusFilter, showIgnored, sortConfig, settings.hideParentWords]);
+
+  // A new filter/search/sort starts the batch over from the top.
+  useEffect(() => {
+    setVisibleCount(PAGE_SIZE);
+  }, [searchQuery, langFilter, statusFilter, showIgnored, sortConfig, settings.hideParentWords]);
+
+  const visibleVocab = useMemo(
+    () => filteredVocab.slice(0, visibleCount),
+    [filteredVocab, visibleCount],
+  );
+  const hiddenCount = filteredVocab.length - visibleVocab.length;
 
   const handleSort = (key: keyof WordAnnotation) => {
     setSortConfig(prev => {
@@ -349,7 +381,7 @@ export default function VocabularyView() {
                   {/* Content-sized on desktop (min-width keeps a floor) so a
                       long label like "All Languages" never overflows the
                       trigger; on mobile it fills its flex half. */}
-                  <SelectTrigger className="w-full md:min-w-[168px]">
+                  <SelectTrigger aria-label="Vocabulary language filter" className="w-full md:min-w-[168px]">
                     <Globe className="h-4 w-4" />
                     <SelectValue placeholder="Language" />
                   </SelectTrigger>
@@ -363,7 +395,7 @@ export default function VocabularyView() {
               </div>
               <div className="flex-1 md:flex-none min-w-0">
                 <Select value={statusFilter} onValueChange={(val) => setStatusFilter(val ?? 'all')}>
-                  <SelectTrigger className="w-full md:min-w-[168px]">
+                  <SelectTrigger aria-label="Vocabulary status filter" className="w-full md:min-w-[168px]">
                     <Filter className="h-4 w-4" />
                     <SelectValue placeholder="Status" />
                   </SelectTrigger>
@@ -521,8 +553,10 @@ export default function VocabularyView() {
         </DialogContent>
       </Dialog>
 
-      {/* Desktop table — the mobile list below replaces it below md */}
-      <div className="hidden overflow-hidden rounded-xl border border-border/70 bg-card md:block">
+      {/* Desktop table — the mobile list below replaces it below md (exactly
+          one of the two is mounted; see useIsDesktop). */}
+      {isDesktop && (
+      <div className="overflow-hidden rounded-xl border border-border/70 bg-card">
         <Table className="[&_td]:py-2.5">
           <TableHeader>
             <TableRow className="border-b border-hairline bg-muted/20">
@@ -558,13 +592,11 @@ export default function VocabularyView() {
                 </TableCell>
               </TableRow>
             ) : (
-              filteredVocab.map((item, index) => (
-                <motion.tr
+              visibleVocab.map((item) => (
+                <tr
                   key={item.id}
-                  initial={{ opacity: 0 }}
-                  animate={{ opacity: 1 }}
-                  transition={{ duration: 0.2, delay: index * 0.02 }}
-                  className="border-b border-hairline hover:bg-muted/30 transition-colors"
+                  data-slot="vocab-row"
+                  className="border-b border-hairline transition-colors hover:bg-muted/30"
                 >
                   <TableCell className="font-medium text-base">
                     <span className="inline-flex items-center gap-1.5">
@@ -586,7 +618,7 @@ export default function VocabularyView() {
                     <StatusBadge status={item.status} />
                   </TableCell>
                   <TableCell>
-                    <span className="text-sm">{languages.find(l => l.id === item.language)?.name || item.language}</span>
+                    <span className="text-sm">{langNames.get(item.language) || item.language}</span>
                   </TableCell>
                   <TableCell className="hidden md:table-cell text-muted-foreground">
                     {item.tags.length > 0 ? (
@@ -605,22 +637,24 @@ export default function VocabularyView() {
                   <TableCell>
                     <RowActions item={item} onEdit={setEditingEntry} />
                   </TableCell>
-                </motion.tr>
+                </tr>
               ))
             )}
           </TableBody>
         </Table>
       </div>
+      )}
 
       {/* Mobile vocabulary list — a deliberate phone layout; same data, filters, sorting and actions */}
-      <div className="md:hidden flex flex-col gap-2">
+      {!isDesktop && (
+      <div className="flex flex-col gap-2">
         {filteredVocab.length === 0 ? (
           <div className="rounded-2xl border border-hairline bg-card p-8 text-center text-sm text-muted-foreground">
             No vocabulary found matching your filters.
           </div>
         ) : (
-          filteredVocab.map(item => {
-            const langName = languages.find(l => l.id === item.language)?.name || item.language;
+          visibleVocab.map(item => {
+            const langName = langNames.get(item.language) || item.language;
             const meta = [];
             if (item.parentWord) {
               meta.push(
@@ -647,7 +681,7 @@ export default function VocabularyView() {
               meta.push(<span key="tags">{item.tags.join(', ')}</span>);
             }
             return (
-              <div key={item.id} className="rounded-2xl border border-hairline bg-card p-4">
+              <div key={item.id} data-slot="vocab-row" className="rounded-2xl border border-hairline bg-card p-4">
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2 flex-wrap">
@@ -678,6 +712,22 @@ export default function VocabularyView() {
           })
         )}
       </div>
+      )}
+
+      {/* Batched rendering — reveals the next slice of a long list. */}
+      {hiddenCount > 0 && (
+        <div className="flex justify-center">
+          <Button
+            variant="outline"
+            data-slot="vocab-show-more"
+            className="gap-2"
+            onClick={() => setVisibleCount(c => c + PAGE_SIZE)}
+          >
+            <ChevronDown className="h-4 w-4" />
+            Show {Math.min(PAGE_SIZE, hiddenCount)} more ({visibleVocab.length} of {filteredVocab.length})
+          </Button>
+        </div>
+      )}
 
       {/* Edit annotation — the shared dialog, pre-filled for the row's entry.
           Saving goes through the same saveWord path as the readers, so edits

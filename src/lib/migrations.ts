@@ -22,9 +22,10 @@
  */
 
 import type { AppState } from '../types';
+import { normalizeViewPreferences } from './preferences.ts';
 
 /** The schema version this build writes. Bump when the shape changes. */
-export const CURRENT_SCHEMA_VERSION = 2;
+export const CURRENT_SCHEMA_VERSION = 3;
 
 /** A migration step: transforms a state of version N into version N+1. */
 export type StateMigration = (state: AppState) => AppState;
@@ -43,6 +44,12 @@ const MIGRATIONS: Record<number, StateMigration> = {
       ...state.settings,
       doubleTapAction: state.settings.doubleTapAction ?? 'ignore',
     },
+  }),
+  // v3: persisted per-screen list filters. Older states have none — fill them
+  // in with the 'all' defaults so no Select comes back uncontrolled.
+  3: state => ({
+    ...state,
+    preferences: normalizeViewPreferences((state as Partial<AppState>).preferences),
   }),
 };
 
@@ -103,5 +110,12 @@ export function migrateState(raw: unknown): AppState | null {
   }
 
   const migrated = runMigrations(raw as AppState, from, CURRENT_SCHEMA_VERSION, MIGRATIONS);
-  return { ...migrated, schemaVersion: CURRENT_SCHEMA_VERSION };
+  // Per-screen filters are normalized on EVERY path, not just the v2 → v3 step:
+  // a current-version blob that lost them (hand-edited backup, partial restore)
+  // must still come back with valid 'all' defaults rather than undefined.
+  return {
+    ...migrated,
+    schemaVersion: CURRENT_SCHEMA_VERSION,
+    preferences: normalizeViewPreferences(migrated.preferences),
+  };
 }

@@ -23,6 +23,8 @@ import { isDesktop } from './lib/storage';
 import { isDue } from './lib/srs';
 import { parentWordKeys } from './lib/vocab';
 import { motion, AnimatePresence } from 'motion/react';
+import { App as NativeApp } from '@capacitor/app';
+import { Capacitor } from '@capacitor/core';
 
 // Views
 import HomeView from './views/HomeView';
@@ -78,8 +80,8 @@ function ToastProvider({ children }: { children: React.ReactNode }) {
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: -10, scale: 0.95 }}
               className={cn(
-                "liquid-glass px-4 py-3 rounded-full border border-hairline",
-                "bg-background/90 text-foreground text-sm font-medium",
+                "brick-shadow-sm px-4 py-3 rounded-control border border-hairline",
+                "bg-background text-foreground text-sm font-medium",
                 toast.type === 'success' && "border-green-500/30",
                 toast.type === 'error' && "border-red-500/30",
                 toast.type === 'info' && "border-primary/30"
@@ -129,14 +131,15 @@ function useDueCount(): number {
 // Due badge — hidden while the count is 0. Compact navigation anchors it to
 // the icon instead of the whole button, keeping it inside the tap target and
 // away from the bar/sidebar edge at narrow widths.
-function DueBadge({ count, placement = 'inline' }: { count: number; placement?: 'inline' | 'icon' }) {
+function DueBadge({ count, placement = 'inline', inverted = false }: { count: number; placement?: 'inline' | 'icon'; inverted?: boolean }) {
   if (count === 0) return null;
   return (
     <span
       data-slot="due-badge"
       aria-hidden="true"
       className={cn(
-        "inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 text-[9px] font-bold leading-none text-primary-foreground tabular-nums shadow-sm",
+        "inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[9px] font-bold leading-none tabular-nums shadow-sm",
+        inverted ? "bg-primary-foreground text-primary" : "bg-primary text-primary-foreground",
         placement === 'icon' ? "absolute -right-2.5 -top-1.5" : "ml-auto",
       )}
     >
@@ -153,8 +156,8 @@ function CommandPalette({ open, onClose, onNavigate, onOpenText }: CommandPalett
   const navItems = [
     { id: 'home' as View, label: 'Home', icon: HomeIcon },
     { id: 'library' as View, label: 'Library', icon: Library },
-    { id: 'vocabulary' as View, label: 'Vocabulary', icon: Table },
     { id: 'review' as View, label: 'Review', icon: Brain },
+    { id: 'vocabulary' as View, label: 'Vocabulary', icon: Table },
     { id: 'stats' as View, label: 'Statistics', icon: BarChart3 },
     { id: 'settings' as View, label: 'Settings', icon: SettingsIcon },
   ];
@@ -186,7 +189,7 @@ function CommandPalette({ open, onClose, onNavigate, onOpenText }: CommandPalett
           initial={{ opacity: 0, scale: 0.95, y: -10 }}
           animate={{ opacity: 1, scale: 1, y: 0 }}
           exit={{ opacity: 0, scale: 0.95, y: -10 }}
-          className="liquid-glass liquid-glass-accent w-full max-w-lg bg-card/90 border border-hairline rounded-2xl overflow-hidden"
+          className="w-full max-w-lg bg-card border border-hairline rounded-2xl overflow-hidden brick-shadow-lg"
           onClick={(e) => e.stopPropagation()}
         >
           <div className="flex items-center gap-3 px-4 py-3 border-b border-hairline">
@@ -312,9 +315,6 @@ function AppContent() {
   const [currentView, setCurrentView] = useState<View>('home');
   const [selectedTextId, setSelectedTextId] = useState<string | null>(null);
   const [isCommandOpen, setIsCommandOpen] = useState(false);
-  // Where the reader's Back (and Escape) should land — whatever view opened
-  // the text (Home's Continue Reading, the Library, the command palette).
-  const [readingReturnView, setReadingReturnView] = useState<View>('home');
   // One-shot navigation actions from Home: "Start Review" jumps straight into
   // a session, and the empty-state buttons hand off to the Library flows
   // (open the Add dialog / the import picker on arrival). Keys change per
@@ -324,23 +324,103 @@ function AppContent() {
   const [libraryAction, setLibraryAction] = useState<'add' | 'import' | null>(null);
   const contentViewportRef = useRef<HTMLDivElement>(null);
   const { theme, setTheme } = useTheme();
-  const { texts, vocabulary, languages, settings, readingProgress, updateSettings } = useApp();
+  const { texts, vocabulary, languages, settings, updateSettings } = useApp();
   const { addToast } = useToast();
   const dueCount = useDueCount();
 
-  // Single navigation entry point: it also expires the one-shot Home actions
-  // when the user leaves the page they target, so a stale flag can never
-  // re-fire later (e.g. auto-opening the Add dialog after a later visit).
-  const go = (view: View) => {
+  // The app has no router, so view changes are mirrored into real History
+  // entries: one entry per forward step, each tagged with the view it belongs
+  // to (`brikletView` + its trail index). The system/browser Back button then
+  // retraces the path the user actually walked — Home → Review → Back → Home,
+  // Vocabulary → Review → Back → Vocabulary — instead of us guessing or
+  // hardcoding a destination. Transient state (an active review session, a
+  // flipped/swiped card) never adds an entry, so Back can't step through
+  // card states.
+  const viewTrailRef = useRef<View[]>(['home']);
+  const trailIndexRef = useRef(0);
+  // file:// builds and opaque-origin documents can refuse History state; the
+  // trail above is then the fallback so Back still walks the same path.
+  const historyWritableRef = useRef(true);
+  // Live state read inside the native listener (registered exactly once, so it
+  // cannot close over a stale render).
+  const backContextRef = useRef({ isCommandOpen });
+  backContextRef.current = { isCommandOpen };
+
+  // The one and only place a view actually changes: it also expires the
+  // one-shot Home actions when the user leaves the page they target, so a
+  // stale flag can never re-fire later (e.g. auto-opening the Add dialog after
+  // a later visit).
+  const navigate = useCallback((view: View) => {
     setCurrentView(view);
     if (view !== 'library') setLibraryAction(null);
     if (view !== 'review') {
       setReviewAutoStartKey(null);
       setIsReviewSessionActive(false);
     }
+  }, []);
+
+  const writeHistoryEntry = useCallback((view: View, index: number, replace = false) => {
+    try {
+      const entry = { brikletView: view, brikletIndex: index };
+      if (replace) window.history.replaceState(entry, '');
+      else window.history.pushState(entry, '');
+      historyWritableRef.current = true;
+    } catch {
+      historyWritableRef.current = false;
+    }
+  }, []);
+
+  // Public navigation entry point (sidebar, tab bar, Home CTAs, palette): one
+  // forward step = one History entry + one trail slot.
+  const go = (view: View) => {
+    if (view !== currentView) {
+      const index = trailIndexRef.current + 1;
+      const trail = viewTrailRef.current.slice(0, index);
+      trail[index] = view;
+      viewTrailRef.current = trail;
+      trailIndexRef.current = index;
+      writeHistoryEntry(view, index);
+    }
+    navigate(view);
   };
 
-  const isFocusedSurface = currentView === 'reading' || (currentView === 'review' && isReviewSessionActive);
+  // Step back exactly one entry. The view switches right here, in the same
+  // task, and the browser's history pointer is moved along with it — popstate
+  // then confirms the same destination. (Waiting for the browser to pop first
+  // would defer the teardown of the surface being left by a task, which the
+  // reader's unmount save could observe mid-reflow.) Leaving a view unmounts
+  // it, so Back can never grade a card, advance the deck or leave a stale
+  // transform behind.
+  const goBack = useCallback(() => {
+    if (trailIndexRef.current <= 0) return;
+    trailIndexRef.current -= 1;
+    navigate(viewTrailRef.current[trailIndexRef.current]);
+    if (historyWritableRef.current) window.history.back();
+  }, [navigate]);
+
+  // The document's first entry is ours too — tag it so an early Back lands on
+  // a real view instead of a foreign/empty entry.
+  useEffect(() => {
+    writeHistoryEntry(viewTrailRef.current[trailIndexRef.current], trailIndexRef.current, true);
+
+    const handlePopState = (event: PopStateEvent) => {
+      const entry = event.state as { brikletView?: View; brikletIndex?: number } | null;
+      // An entry we did not create (the user walked out of the app): leave it
+      // to the browser.
+      if (!entry?.brikletView || typeof entry.brikletIndex !== 'number') return;
+      trailIndexRef.current = entry.brikletIndex;
+      navigate(entry.brikletView);
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, [navigate, writeHistoryEntry]);
+
+  // The reader is a focused surface only while it actually has a text to show:
+  // a History entry whose text was deleted meanwhile keeps the normal chrome
+  // (and falls back to the Library) instead of hiding it around a dead reader.
+  const openText = selectedTextId ? texts.find(t => t.id === selectedTextId) : undefined;
+  const isFocusedSurface = (currentView === 'reading' && !!openText) || (currentView === 'review' && isReviewSessionActive);
 
   // Setup pages may be scrolled when a focused reader/review session starts.
   // Reset that shared viewport before hiding its overflow, otherwise the new
@@ -351,8 +431,42 @@ function AppContent() {
     }
   }, [isFocusedSurface]);
 
+  // Android hardware Back. Capacitor hands the button to JS; with no listener
+  // the OS simply closes the app, which is the bug this replaces. Priority:
+  // palette → open overlay → the app's own History (one step, exactly like the
+  // browser Back button) → Android's own meaning (close the app) at the root.
+  const handleHardwareBack = useCallback(() => {
+    if (backContextRef.current.isCommandOpen) {
+      setIsCommandOpen(false);
+      return;
+    }
+
+    // A modal owns the press: dismiss it rather than navigating (or exiting)
+    // out from under it. Base UI listens for Escape on the document, so a
+    // bubbling Escape from the overlay dismisses it.
+    const overlay = document.querySelector<HTMLElement>('[role="dialog"], [data-slot="word-status-arc"]');
+    if (overlay) {
+      overlay.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      return;
+    }
+
+    if (trailIndexRef.current > 0) {
+      goBack();
+      return;
+    }
+
+    void NativeApp.exitApp();
+  }, [goBack]);
+
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    const listener = NativeApp.addListener('backButton', () => handleHardwareBack());
+    return () => {
+      void listener.then(handle => handle.remove());
+    };
+  }, [handleHardwareBack]);
+
   const handleOpenText = (id: string) => {
-    setReadingReturnView(currentView);
     setSelectedTextId(id);
     go('reading');
   };
@@ -391,7 +505,7 @@ function AppContent() {
     if (Date.now() - getLastBackupTime() < DAY_MS) return;
 
     const timer = setTimeout(() => {
-      downloadBackup({ texts, vocabulary, languages, settings, readingProgress });
+      downloadBackup({ texts, vocabulary, languages, settings });
       addToast('Daily backup saved to your Downloads folder 💾', 'info');
     }, 8000);
 
@@ -401,8 +515,8 @@ function AppContent() {
   const navItems = [
     { id: 'home', label: 'Home', icon: HomeIcon },
     { id: 'library', label: 'Library', icon: Library },
-    { id: 'vocabulary', label: 'Vocabulary', icon: Table },
     { id: 'review', label: 'Review', icon: Brain },
+    { id: 'vocabulary', label: 'Vocabulary', icon: Table },
     { id: 'stats', label: 'Statistics', icon: BarChart3 },
     { id: 'settings', label: 'Settings', icon: SettingsIcon },
   ];
@@ -441,8 +555,8 @@ function AppContent() {
           />
         );
       case 'reading':
-        return selectedTextId ? (
-          <ReadingView textId={selectedTextId} onBack={() => go(readingReturnView)} />
+        return openText ? (
+          <ReadingView textId={openText.id} onBack={goBack} />
         ) : (
           <LibraryView onOpenText={handleOpenText} />
         );
@@ -472,10 +586,7 @@ function AppContent() {
       <CommandPalette 
         open={isCommandOpen} 
         onClose={() => setIsCommandOpen(false)}
-        onNavigate={(view) => {
-          go(view);
-          setSelectedTextId(null);
-        }}
+        onNavigate={go}
         onOpenText={handleOpenText}
       />
 
@@ -484,7 +595,7 @@ function AppContent() {
           and edge-swipe gesture are gone on phones. Desktop still collapses
           to an icons-only rail (settings.sidebarCollapsed). */}
       <aside className={cn(
-        "hidden md:flex md:relative inset-y-0 left-0 z-50 w-64 frosted-glass bg-sidebar/85 border-r border-hairline",
+        "hidden md:flex md:relative inset-y-0 left-0 z-50 w-64 bg-sidebar border-r border-hairline",
         settings.sidebarCollapsed && "md:w-16"
       )}>
         <div className="flex flex-col h-full">
@@ -492,57 +603,73 @@ function AppContent() {
             type="button"
             onClick={() => go('home')}
             className={cn(
-              "p-6 flex items-center gap-3 border-b border-hairline w-full cursor-pointer text-left select-none",
+              "group p-6 flex items-center gap-3 border-b border-hairline w-full cursor-pointer text-left select-none",
               settings.sidebarCollapsed && "md:justify-center md:px-0"
             )}
             aria-label="Go to Home"
           >
-            <img
-              src="/logo.png"
-              alt="Briklet"
-              className="w-9 h-9 rounded-full object-cover"
-            />
-            <h1 className={cn("text-xl font-semibold tracking-tight-apple", settings.sidebarCollapsed && "md:hidden")}>
-              Briklet
-            </h1>
+            {/* Brick mark. Both bricks live in one fixed-size container whose
+                bounds ARE the canonical logo, so the mark (28px tall ≈ 1.4×
+                the 20px wordmark) never reflows the header. At rest the mark
+                sits fully assembled; hover pulls it apart by a small translate
+                delta on each brick — nothing scales, rotates or bounces. */}
+            <span className="relative h-7 w-10 shrink-0" aria-hidden="true">
+              {/* Hover: drifts 6px up-right. */}
+              <span className="absolute left-0 top-0 h-4 w-8 rounded-[2px] bg-primary shadow-sm shadow-primary/20 transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] group-hover:translate-x-[6px] group-hover:-translate-y-[6px] motion-reduce:transition-none" />
+              {/* Hover: drifts 6px down-left. */}
+              <span className="absolute left-2 top-3 h-4 w-8 rounded-[2px] bg-primary shadow-sm shadow-primary/20 transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] group-hover:-translate-x-[6px] group-hover:translate-y-[6px] motion-reduce:transition-none" />
+            </span>
+            <span className={cn("flex min-w-0 flex-col", settings.sidebarCollapsed && "md:hidden")}>
+              <h1 className="font-heading text-xl font-black uppercase leading-none tracking-tight">Briklet</h1>
+              <span className="mt-1 font-mono text-[8px] font-bold uppercase tracking-[0.3em] text-primary/80">Linguistic Lab</span>
+            </span>
           </button>
 
           <ScrollArea className="flex-1 py-4">
             <nav className={cn("px-3 space-y-1", settings.sidebarCollapsed && "md:px-1")}>
-              {navItems.map((item) => (
-                <Button
-                  key={item.id}
-                  variant={currentView === item.id || (currentView === 'reading' && item.id === 'library') ? 'secondary' : 'ghost'}
-                  aria-label={item.id === 'review' && dueCount > 0
-                    ? `Review, ${dueCount} card${dueCount === 1 ? '' : 's'} due`
-                    : item.label}
-                  className={cn(
-                    "w-full justify-start gap-3 relative",
-                    settings.sidebarCollapsed && "md:justify-center md:px-0",
-                    currentView === item.id && "bg-primary/10 text-primary hover:bg-primary/15"
-                  )}
-                  onClick={() => go(item.id as View)}
-                >
-                  <span className="relative shrink-0">
-                    <item.icon className="h-4 w-4" />
-                    {item.id === 'review' && settings.sidebarCollapsed && <DueBadge count={dueCount} placement="icon" />}
-                  </span>
-                  <span className={cn("font-medium", settings.sidebarCollapsed && "md:hidden")}>{item.label}</span>
-                  {item.id === 'review' && !settings.sidebarCollapsed && <DueBadge count={dueCount} />}
-                </Button>
-              ))}
+              {navItems.map((item) => {
+                const active = currentView === item.id || (currentView === 'reading' && item.id === 'library');
+                return (
+                  <Button
+                    key={item.id}
+                    variant={active ? 'secondary' : 'ghost'}
+                    aria-label={item.id === 'review' && dueCount > 0
+                      ? `Review, ${dueCount} card${dueCount === 1 ? '' : 's'} due`
+                      : item.label}
+                    className={cn(
+                      "w-full justify-start gap-3 relative font-heading text-xs font-bold uppercase tracking-wider",
+                      settings.sidebarCollapsed && "md:justify-center md:px-0",
+                      active && "bg-primary text-primary-foreground shadow-sm shadow-primary/25 hover:bg-primary/90"
+                    )}
+                    onClick={() => go(item.id as View)}
+                  >
+                    <span className="relative shrink-0">
+                      <item.icon className="h-4 w-4" />
+                      {item.id === 'review' && settings.sidebarCollapsed && <DueBadge count={dueCount} placement="icon" inverted={active} />}
+                    </span>
+                    <span className={cn(settings.sidebarCollapsed && "md:hidden")}>{item.label}</span>
+                    {item.id === 'review' && !settings.sidebarCollapsed && <DueBadge count={dueCount} inverted={active} />}
+                  </Button>
+                );
+              })}
             </nav>
           </ScrollArea>
 
-          <div className={cn("p-4 border-t border-hairline text-xs text-muted-foreground text-center", settings.sidebarCollapsed && "md:hidden")}>
-            Briklet v1.0.0
+          <div className={cn("border-t border-hairline p-4", settings.sidebarCollapsed && "md:hidden")}>
+            <div className="flex items-center justify-between rounded-control border border-hairline bg-muted/40 px-3 py-2">
+              <div className="flex flex-col">
+                <span className="font-mono text-[7px] font-bold uppercase tracking-widest text-muted-foreground">Briklet Core</span>
+                <span className="font-mono text-[9px] font-bold uppercase tracking-wider text-primary">v1.0.0</span>
+              </div>
+              <span className="h-2 w-2 rounded-full bg-green-500" aria-hidden="true" />
+            </div>
           </div>
         </div>
       </aside>
 
       {/* Main Content */}
       <main className="flex-1 flex flex-col min-w-0 overflow-hidden">
-        {!isFocusedSurface && <header className="app-top-bar border-b border-hairline flex items-center justify-between px-3 sm:px-6 frosted-glass bg-background/80 sticky top-0 z-30">
+        {!isFocusedSurface && <header className="app-top-bar border-b border-hairline flex items-center justify-between px-3 sm:px-6 bg-background sticky top-0 z-30">
           <div className="flex items-center gap-4">
             {/* Burger — desktop only now: toggles the icons-only rail
                 (persisted in settings). Below md the navigation lives in the
@@ -556,7 +683,8 @@ function AppContent() {
             >
               <Menu className="h-5 w-5" />
             </Button>
-            <h2 className="text-sm font-medium text-muted-foreground uppercase tracking-wider">
+            <span className="hidden h-2 w-2 shrink-0 rounded-full bg-primary animate-pulse md:inline-block" aria-hidden="true" />
+            <h2 className="font-heading text-xs font-bold text-foreground/80 uppercase tracking-wider">
               {navItems.find(i => i.id === currentView)?.label || 'Reading'}
             </h2>
           </div>
@@ -630,7 +758,7 @@ function AppContent() {
           main destinations (Settings lives in the header); hidden while
           reading, since the reader is a focused surface with its own Back. */}
       {!isFocusedSurface && (
-      <nav className="app-bottom-bar md:hidden fixed z-40 rounded-[28px] border border-white/30 frosted-glass bg-background/72 shadow-[0_14px_42px_rgba(24,18,10,0.18)] dark:border-white/15 dark:bg-background/68 dark:shadow-[0_16px_44px_rgba(0,0,0,0.42)]">
+      <nav className="app-bottom-bar md:hidden fixed z-40 rounded-[28px] border border-hairline bg-card brick-shadow-lg">
         <div className="grid grid-cols-5 gap-0.5 p-1.5">
           {mobileNavItems.map(item => {
             const active = currentView === item.id;
@@ -646,7 +774,7 @@ function AppContent() {
                 className={cn(
                   "relative flex min-h-[58px] touch-manipulation flex-col items-center justify-center gap-1 rounded-[22px] px-0.5 py-1.5 text-[11px] font-medium transition-[transform,color,background-color,box-shadow] duration-200 select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary/60 active:scale-[0.96]",
                   active
-                    ? "liquid-glass -translate-y-1 border border-white/35 bg-background/72 text-primary shadow-[0_8px_22px_rgba(72,47,17,0.16)] dark:border-white/15 dark:bg-background/62 dark:shadow-[0_9px_24px_rgba(0,0,0,0.38)]"
+                    ? "-translate-y-1 border border-hairline bg-muted text-primary brick-shadow-sm"
                     : "text-muted-foreground hover:bg-background/35 hover:text-foreground",
                 )}
               >

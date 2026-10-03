@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import { cn } from '../lib/utils';
@@ -87,9 +87,25 @@ export default function WordStatusArc({
   onClose,
 }: WordStatusArcProps) {
   const [hovered, setHovered] = useState<ChoiceStatus | null>(null);
+  // The chip the finger is currently over after a long-press drag.
+  const [dragged, setDragged] = useState<ChoiceStatus | null>(null);
+  // The backdrop only closes on a genuinely NEW touch: the press that opened
+  // the ring ends with a tap (click) synthesized by the browser, and that
+  // release must do nothing. A backdrop pointerdown can only come from a fresh
+  // gesture — the opening press happened on the word before the ring existed.
+  const backdropArmedRef = useRef(false);
+  const layoutRef = useRef<Layout | null>(null);
+  const pointerRef = useRef<{ x: number; y: number; moved: boolean } | null>(null);
+  // The readers pass inline arrow callbacks; holding them in a ref keeps the
+  // gesture effect below tied to the ring opening/closing only.
+  const callbacksRef = useRef({ onSelect, onClose });
+  callbacksRef.current = { onSelect, onClose };
 
   useEffect(() => {
-    if (!anchor) setHovered(null);
+    if (!anchor) {
+      setHovered(null);
+      setDragged(null);
+    }
   }, [anchor]);
 
   useEffect(() => {
@@ -102,8 +118,86 @@ export default function WordStatusArc({
   }, [anchor, onClose]);
 
   const layout = anchor ? getLayout(anchor) : null;
+  // The ring is laid out during render; the gesture listeners read the latest
+  // geometry through this ref (assigned after every render).
+  useEffect(() => {
+    layoutRef.current = layout;
+  });
+
+  // Long-press → drag → release, in ONE finger: once the ring is open the same
+  // press can be dragged onto a status chip and released there, so picking a
+  // status never requires lifting and tapping again. Releasing without moving
+  // keeps the ring open for a tap (the old flow); releasing after a drag that
+  // ended on empty space dismisses it.
+  useEffect(() => {
+    if (!anchor) return;
+    pointerRef.current = {
+      x: (anchor.left + anchor.right) / 2,
+      y: (anchor.top + anchor.bottom) / 2,
+      moved: false,
+    };
+    const hitTest = (x: number, y: number): ChoiceStatus | null => {
+      const ring = layoutRef.current;
+      if (!ring) return null;
+      let best: ChoiceStatus | null = null;
+      let bestDistance = Infinity;
+      CHOICES.forEach(({ status }, index) => {
+        const point = ring.points[index];
+        const distance = Math.hypot(x - point.x, y - point.y);
+        if (distance <= HIT / 2 + 8 && distance < bestDistance) {
+          bestDistance = distance;
+          best = status;
+        }
+      });
+      return best;
+    };
+    const onPointerMove = (event: PointerEvent) => {
+      const pointer = pointerRef.current;
+      if (!pointer) return;
+      if (!pointer.moved && Math.hypot(event.clientX - pointer.x, event.clientY - pointer.y) > 12) {
+        pointer.moved = true;
+      }
+      if (pointer.moved) setDragged(hitTest(event.clientX, event.clientY));
+    };
+    const onPointerUp = (event: PointerEvent) => {
+      const pointer = pointerRef.current;
+      pointerRef.current = null;
+      setDragged(null);
+      if (!pointer) return;
+      // A long press released without dragging is not a choice — it leaves the
+      // ring open for a tap (and must never pick the chip that happens to sit
+      // near the word once the ring has been nudged inside the viewport).
+      if (!pointer.moved) return;
+      const target = hitTest(event.clientX, event.clientY);
+      // Dragging straight onto a chip still grades (an optional shortcut), but
+      // releasing anywhere else must do NOTHING — the ring stays open for a
+      // plain tap on a chip or a tap outside to dismiss.
+      if (target) callbacksRef.current.onSelect(target);
+    };
+    // The browser took the gesture over (a scroll pan, say). Never grade from
+    // that — just drop the drag and leave the ring for a plain tap.
+    const onPointerCancel = () => {
+      pointerRef.current = null;
+      setDragged(null);
+    };
+    // Capture phase: the events are dispatched on the pressed word (touch keeps
+    // implicit capture on it), so listening high on the window is what makes
+    // the drag visible here.
+    window.addEventListener('pointermove', onPointerMove, true);
+    window.addEventListener('pointerup', onPointerUp, true);
+    window.addEventListener('pointercancel', onPointerCancel, true);
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove, true);
+      window.removeEventListener('pointerup', onPointerUp, true);
+      window.removeEventListener('pointercancel', onPointerCancel, true);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [anchor]);
+
   const active =
-    hovered ?? (currentStatus && currentStatus !== 'new' ? (currentStatus as ChoiceStatus) : null);
+    dragged ??
+    hovered ??
+    (currentStatus && currentStatus !== 'new' ? (currentStatus as ChoiceStatus) : null);
 
   // The readout floats radially outward from the active chip — never over the
   // word — then clamps inside the viewport so it can never be cut off.
@@ -139,7 +233,12 @@ export default function WordStatusArc({
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            onClick={onClose}
+            onPointerDown={() => { backdropArmedRef.current = true; }}
+            onClick={() => {
+              if (!backdropArmedRef.current) return; // the opening press's release
+              backdropArmedRef.current = false;
+              onClose();
+            }}
           />
           {/* The pressed word stays visible and becomes the centre of the
               interaction — a soft highlight instead of a second bubble. */}
@@ -186,6 +285,7 @@ export default function WordStatusArc({
                   className={cn(
                     'group pointer-events-auto absolute flex h-12 w-12 -translate-x-1/2 -translate-y-1/2 items-center justify-center hover:z-10 focus-visible:z-10 focus-visible:outline-none',
                     selected && 'z-10',
+                    dragged === status && 'z-20',
                   )}
                   style={{ left: point.x, top: point.y }}
                   onClick={() => onSelect(status)}
@@ -199,6 +299,7 @@ export default function WordStatusArc({
                     className={cn(
                       'flex h-9 w-9 items-center justify-center rounded-full border border-white/25 bg-popover/95 shadow-sm backdrop-blur-md transition-all duration-150 group-hover:scale-110 group-focus-visible:scale-110 active:scale-95 dark:border-white/15 dark:bg-popover/92',
                       selected && 'ring-2 ring-primary',
+                      dragged === status && 'scale-125 ring-2 ring-primary',
                     )}
                   >
                     <span className={cn('size-3.5 rounded-full', statusDotColors[status])} />

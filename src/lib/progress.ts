@@ -1,25 +1,36 @@
 import type { WordAnnotation } from '../types';
 import { isPhrase, phraseParts } from './phrases.ts';
 
+/** How much of a text's unique normalized vocabulary is annotated. */
+export interface TextWordCoverage {
+  /** Unique normalized words in the text (repeats collapse, perthe vocab key). */
+  total: number;
+  /** How many of them resolve to a vocabulary entry (or are covered by a
+      saved phrase / are annotated under any status — ignoring counts too). */
+  annotated: number;
+}
+
 /**
- * Reading progress 0–100 for a text: the share of its unique words covered by
- * annotated vocabulary — INCLUDING ignored words. Ignoring a word is a
- * deliberate annotation ("I already know this" / a name / not worth learning),
- * so it is not a "new" word and counts as covered like any other status.
- * Words covered by an annotated phrase count through it — a phrase like
- * "vor allem" is ONE vocab entry, but the bar is word-based, so its parts are
- * counted via the phrase. Shared by the Library cards and the Home page so
- * both always show the same number. (Only reading progress is affected — due
- * counts for review still exclude ignored words.)
+ * The single source of truth for a text's word coverage: the share of its
+ * UNIQUE words covered by annotated vocabulary — INCLUDING ignored words.
+ * Ignoring a word is a deliberate annotation ("I already know this" / a name /
+ * not worth learning), so it is not a "new" word and counts as covered like any
+ * other status. Words covered by an annotated phrase count through it — a
+ * phrase like "vor allem" is ONE vocab entry, but the count is word-based, so
+ * its parts are counted via the phrase.
+ *
+ * Both the Library/Home progress bar (`calculateTextProgress`) and the Library
+ * word-processing status (`deriveBookCompletion`) read this one function, so
+ * they can never disagree.
  */
-export const calculateTextProgress = (
+export const textWordCoverage = (
   content: string,
   language: string,
   vocabulary: Record<string, WordAnnotation>,
-): number => {
+): TextWordCoverage => {
   const words = content.toLowerCase().match(/[\p{L}\p{M}]+/gu) || [];
   const uniqueWords = Array.from(new Set(words));
-  if (uniqueWords.length === 0) return 0;
+  if (uniqueWords.length === 0) return { total: 0, annotated: 0 };
 
   const phraseWords = new Set(
     Object.values<WordAnnotation>(vocabulary)
@@ -27,11 +38,27 @@ export const calculateTextProgress = (
       .flatMap(v => phraseParts(v.word)),
   );
 
-  const annotatedCount = uniqueWords.filter(word => {
+  const annotated = uniqueWords.filter(word => {
     if (phraseWords.has(word)) return true;
     const key = `${word}_${language}`;
     return !!vocabulary[key];
   }).length;
 
-  return Math.round((annotatedCount / uniqueWords.length) * 100);
+  return { total: uniqueWords.length, annotated };
+};
+
+/**
+ * Reading progress 0–100 for a text: the share of its unique words covered by
+ * annotated vocabulary (including ignored). Shared by the Library cards and the
+ * Home page so both always show the same number. (Only the bar is affected —
+ * due counts for review still exclude ignored words.)
+ */
+export const calculateTextProgress = (
+  content: string,
+  language: string,
+  vocabulary: Record<string, WordAnnotation>,
+): number => {
+  const { total, annotated } = textWordCoverage(content, language, vocabulary);
+  if (total === 0) return 0;
+  return Math.round((annotated / total) * 100);
 };

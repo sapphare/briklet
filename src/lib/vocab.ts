@@ -131,6 +131,7 @@ export function applySaveWord(
         tags: [],
         status: annotation.status || 'new',
         parentWord: undefined,
+        usageContext: annotation.usageContext || '',
         createdAt: now,
         updatedAt: now,
       };
@@ -152,6 +153,7 @@ export function applySaveWord(
     status: annotation.status || existing?.status || 'new',
     sourceTextId: annotation.sourceTextId || existing?.sourceTextId,
     parentWord: parent ?? existing?.parentWord,
+    usageContext: annotation.usageContext ?? existing?.usageContext,
     repetitions: annotation.repetitions ?? existing?.repetitions,
     interval: annotation.interval ?? existing?.interval,
     easeFactor: annotation.easeFactor ?? existing?.easeFactor,

@@ -2,12 +2,15 @@
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
 @import "@fontsource-variable/geist";
+@import "@fontsource-variable/space-grotesk";
+@import "@fontsource-variable/jetbrains-mono";
 
 @custom-variant dark (&:is(.dark *));
 
 @theme inline {
-    --font-heading: var(--font-sans);
-    --font-sans: 'Geist Variable', system-ui, -apple-system, sans-serif;
+    --font-heading: "Space Grotesk Variable", "Space Grotesk", system-ui, sans-serif;
+    --font-sans: "Geist Variable", "Inter", system-ui, -apple-system, sans-serif;
+    --font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, monospace;
     --color-sidebar-ring: var(--sidebar-ring);
     --color-sidebar-border: var(--sidebar-border);
     --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
@@ -53,87 +56,81 @@
 :root {
     --app-safe-top: var(--safe-area-inset-top, env(safe-area-inset-top, 0px));
     --app-safe-bottom: var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px));
-    /* Creamy light theme (Aug 14, 2026): a warm, softer cream instead of a
-       stark near-white — surfaces carry a gentle butter tone, text is a warm
-       charcoal (never pure black), and borders have a warm cast. The orange
-       accent and every dark-theme token are untouched. */
-    --background: #F7F0E1;
-    --foreground: #2A241C;
-    --card: #FBF6EA;
-    --card-foreground: #2A241C;
-    --popover: #FBF6EA;
-    --popover-foreground: #2A241C;
-    --primary: #E36F1C;
+    /* Brick theme: warm cream canvas, brick-orange accent, warm hairlines.
+       Ported from brikleeet-new's token set. */
+    --background: #F9F8F3;
+    --foreground: #1C1C1A;
+    --card: #FFFFFF;
+    --card-foreground: #1C1C1A;
+    --popover: #FFFFFF;
+    --popover-foreground: #1C1C1A;
+    --primary: #C34A2C;
     --primary-foreground: #FFFFFF;
-    --secondary: #EFE4CC;
-    --secondary-foreground: #E36F1C;
-    --muted: #EFE4CC;
-    --muted-foreground: #6E675D;
-    --accent: #EFE4CC;
-    --accent-foreground: #E36F1C;
+    --secondary: #F1EFE3;
+    --secondary-foreground: #C34A2C;
+    --muted: #F1EFE3;
+    --muted-foreground: #706F66;
+    --accent: #F1EFE3;
+    --accent-foreground: #C34A2C;
     --destructive: oklch(0.577 0.245 27.325);
-    --border: rgba(93, 71, 41, 0.14);
-    --input: rgba(93, 71, 41, 0.14);
-    --ring: #E36F1C;
-    --chart-1: #E36F1C;
-    --chart-2: #F59E0B;
+    --border: #E5E2D1;
+    --input: #E5E2D1;
+    --ring: #C34A2C;
+    --chart-1: #C34A2C;
+    --chart-2: #E36F1C;
     --chart-3: #84CC16;
     --chart-4: #10B981;
     --chart-5: #3B82F6;
-    --radius: 0.625rem;
-    /* Ordinary controls intentionally use the same fully rounded shape. */
-    --control-radius: 9999px;
-    --sidebar: rgba(239, 228, 204, 0.88);
-    --sidebar-foreground: #2A241C;
-    --sidebar-primary: #E36F1C;
+    --radius: 1rem;
+    /* Controls are brick rectangles: rounded, never pills. Pills stay only on
+       shapes that carry that meaning (switches, tags, badges). */
+    --control-radius: 1rem;
+    --sidebar: #F9F8F3;
+    --sidebar-foreground: #1C1C1A;
+    --sidebar-primary: #C34A2C;
     --sidebar-primary-foreground: #FFFFFF;
-    --sidebar-accent: #E6DABF;
-    --sidebar-accent-foreground: #E36F1C;
-    --sidebar-border: rgba(93, 71, 41, 0.14);
-    --sidebar-ring: #E36F1C;
-    /* Apple-inspired spacing tokens */
-    --spacing-xxs: 4px;
-    --spacing-xs: 8px;
-    --spacing-sm: 12px;
-    --spacing-md: 17px;
-    --spacing-lg: 24px;
-    --spacing-xl: 32px;
-    --spacing-2xl: 48px;
-    --spacing-section: 80px;
+    --sidebar-accent: #F1EFE3;
+    --sidebar-accent-foreground: #C34A2C;
+    --sidebar-border: #E5E2D1;
+    --sidebar-ring: #C34A2C;
+    /* Brick depth: soft warm shadows instead of glass. */
+    --brick-shadow-sm: 0 10px 20px -10px rgba(195, 74, 44, 0.10);
+    --brick-shadow: 0 20px 40px -15px rgba(195, 74, 44, 0.15);
+    --brick-shadow-lg: 0 30px 60px -20px rgba(195, 74, 44, 0.25);
 }
 
 .dark {
-    --background: #1A1A1F;
-    --foreground: #EDEDEF;
-    --card: #222228;
-    --card-foreground: #EDEDEF;
-    --popover: #222228;
-    --popover-foreground: #EDEDEF;
-    --primary: #E36F1C;
-    --primary-foreground: #FFFFFF;
-    --secondary: #2C2C33;
-    --secondary-foreground: #EDEDEF;
-    --muted: #2C2C33;
-    --muted-foreground: #98989F;
-    --accent: #2C2C33;
-    --accent-foreground: #EDEDEF;
+    --background: #141412;
+    --foreground: #E5E2D1;
+    --card: #1C1C1A;
+    --card-foreground: #E5E2D1;
+    --popover: #1C1C1A;
+    --popover-foreground: #E5E2D1;
+    --primary: #D35A3C;
+    --primary-foreground: #141412;
+    --secondary: #2A2A26;
+    --secondary-foreground: #E5E2D1;
+    --muted: #2A2A26;
+    --muted-foreground: #A1A196;
+    --accent: #2A2A26;
+    --accent-foreground: #E5E2D1;
     --destructive: oklch(0.704 0.191 22.216);
-    --border: rgba(255, 255, 255, 0.1);
-    --input: rgba(255, 255, 255, 0.1);
-    --ring: #E36F1C;
-    --chart-1: #E36F1C;
-    --chart-2: #F59E0B;
+    --border: #2A2A26;
+    --input: #2A2A26;
+    --ring: #D35A3C;
+    --chart-1: #D35A3C;
+    --chart-2: #E36F1C;
     --chart-3: #84CC16;
     --chart-4: #10B981;
     --chart-5: #3B82F6;
-    --sidebar: rgba(34, 34, 40, 0.9);
-    --sidebar-foreground: #EDEDEF;
-    --sidebar-primary: #E36F1C;
-    --sidebar-primary-foreground: #FFFFFF;
-    --sidebar-accent: #2C2C33;
-    --sidebar-accent-foreground: #EDEDEF;
-    --sidebar-border: rgba(255, 255, 255, 0.1);
-    --sidebar-ring: #E36F1C;
+    --sidebar: #1C1C1A;
+    --sidebar-foreground: #E5E2D1;
+    --sidebar-primary: #8A8A6A;
+    --sidebar-primary-foreground: #141412;
+    --sidebar-accent: #2A2A26;
+    --sidebar-accent-foreground: #E5E2D1;
+    --sidebar-border: #2A2A26;
+    --sidebar-ring: #8A8A6A;
 }
 
 @layer base {
@@ -150,8 +147,8 @@
   html {
     @apply font-sans;
   }
-  /* Apple-inspired display typography with tight tracking */
   h1, h2, h3, h4, h5, h6 {
+    @apply font-heading;
     letter-spacing: -0.02em;
     font-weight: 600;
   }
@@ -177,8 +174,8 @@
   }
 }
 
-/* Utility classes for Apple-inspired design */
 @layer utilities {
+  /* Safe-area + shell geometry (unchanged — these drive real device layout). */
   .app-top-bar {
     height: calc(4rem + var(--app-safe-top));
     padding-top: var(--app-safe-top);
@@ -194,9 +191,26 @@
   .reader-bottom-safe {
     bottom: max(0.75rem, var(--app-safe-bottom));
   }
-  /* Select triggers use the fully rounded control token; their tall popup
-     must not inherit that pill geometry. Keep menus compact, scrollable, and
-     inside the phone viewport while retaining a subtle translucent surface. */
+  .focused-safe-area {
+    padding-top: var(--app-safe-top);
+    padding-bottom: var(--app-safe-bottom);
+  }
+  .reader-search {
+    position: fixed;
+    z-index: 60;
+    top: calc(4rem + var(--app-safe-top) + 0.5rem);
+    left: 0.75rem;
+    right: 0.75rem;
+  }
+  @media (min-width: 640px) {
+    .reader-search {
+      position: static;
+    }
+  }
+
+  /* Select triggers use the brick control shape; their tall popup must not
+     inherit anything else. Keep menus compact, scrollable, and inside the
+     phone viewport. */
   [data-slot="select-content"] {
     max-height: min(20rem, var(--available-height, 20rem)) !important;
     max-width: calc(100vw - 1rem);
@@ -217,9 +231,8 @@
       padding-block: 0.75rem;
     }
   }
-  /* Dropdown menus get the same rectangular popup treatment as Select: the
-     global fully-rounded control token must not collapse a tall menu into a
-     pill/blob, and a menu sized to a 44px icon trigger would wrap its labels. */
+  /* Dropdown menus get the same rectangular popup treatment as Select: a menu
+     sized to a 44px icon trigger would otherwise wrap its labels. */
   [data-slot="dropdown-menu-content"],
   [data-slot="dropdown-menu-sub-content"] {
     border-radius: 0.75rem !important;
@@ -251,22 +264,7 @@
       padding-block: 0.75rem;
     }
   }
-  .focused-safe-area {
-    padding-top: var(--app-safe-top);
-    padding-bottom: var(--app-safe-bottom);
-  }
-  .reader-search {
-    position: fixed;
-    z-index: 60;
-    top: calc(4rem + var(--app-safe-top) + 0.5rem);
-    left: 0.75rem;
-    right: 0.75rem;
-  }
-  @media (min-width: 640px) {
-    .reader-search {
-      position: static;
-    }
-  }
+
   /* Double-tap is a touch-reader gesture. Keep its preference out of
      mouse/trackpad Settings, where the gesture deliberately does not run. */
   @media (hover: hover) and (pointer: fine) {
@@ -288,122 +286,27 @@
     }
   }
 
-  /* Light theme ambient wash. Glass only reads as glass when there is
-     something behind it to refract: this soft cream/orange/lime field replaces
-     the previous flat cream so the translucent chrome has real depth. Dark mode
-     keeps its own flat field. */
-  html:not(.dark) body {
-    background-image:
-      radial-gradient(1100px 640px at 8% -12%, rgba(255, 255, 255, 0.95), rgba(255, 255, 255, 0) 62%),
-      radial-gradient(880px 540px at 102% 2%, rgba(227, 111, 28, 0.12), rgba(227, 111, 28, 0) 64%),
-      radial-gradient(760px 520px at 92% 112%, rgba(132, 204, 22, 0.10), rgba(132, 204, 22, 0) 62%),
-      linear-gradient(158deg, #FBF6EA 0%, #F7EFDE 46%, #F2E6D1 100%);
-    background-attachment: fixed;
+  /* Brick surfaces: flat cards with soft warm depth; no backdrop-filter
+     anywhere, so the app reads the same in every WebView. */
+  .brick-pattern {
+    background-image: radial-gradient(circle at 2px 2px, currentColor 1px, transparent 0);
+    background-size: 32px 32px;
+  }
+  .brick-shadow-sm {
+    box-shadow: var(--brick-shadow-sm);
+  }
+  .brick-shadow {
+    box-shadow: var(--brick-shadow);
+  }
+  .brick-shadow-lg {
+    box-shadow: var(--brick-shadow-lg);
   }
 
-  /* Liquid glass: a cross-platform, CSS-only treatment for app chrome.
-     Semi-opaque bg-* utilities still provide the readable fallback when a
-     WebView cannot composite backdrop filters. */
-  .liquid-glass,
-  .frosted-glass {
-    isolation: isolate;
-    background-image:
-      linear-gradient(135deg, rgba(255, 255, 255, 0.55) 0%, rgba(255, 255, 255, 0.16) 34%, rgba(255, 255, 255, 0.05) 52%, rgba(227, 111, 28, 0.07) 74%, rgba(255, 255, 255, 0.30) 100%);
-    border-color: rgba(255, 255, 255, 0.45);
-    box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.78),
-      inset 1px 0 0 rgba(255, 255, 255, 0.34),
-      inset 0 -1px 0 rgba(93, 71, 41, 0.10),
-      inset 0 12px 26px -20px rgba(255, 255, 255, 0.95),
-      0 10px 30px rgba(72, 47, 17, 0.10);
-    backdrop-filter: blur(24px) saturate(185%) contrast(105%);
-    -webkit-backdrop-filter: blur(24px) saturate(185%) contrast(105%);
-    transition: background-color 180ms ease, box-shadow 180ms ease, filter 180ms ease;
-  }
-
-  /* Light chrome is deliberately more see-through than the dark recipes so the
-     ambient wash refracts through the header, sidebar and tab bar. */
-  html:not(.dark) header.frosted-glass,
-  html:not(.dark) aside.frosted-glass,
-  html:not(.dark) nav.frosted-glass {
-    background-color: rgba(252, 248, 239, 0.6);
-  }
-
-  .dark .liquid-glass,
-  .dark .frosted-glass {
-    background-image:
-      linear-gradient(135deg, rgba(255, 255, 255, 0.13), rgba(255, 255, 255, 0.025) 42%, rgba(227, 111, 28, 0.08) 76%, rgba(255, 255, 255, 0.06));
-    border-color: rgba(255, 255, 255, 0.16);
-    box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.22),
-      inset 1px 0 0 rgba(255, 255, 255, 0.07),
-      inset 0 -1px 0 rgba(0, 0, 0, 0.38),
-      0 12px 32px rgba(0, 0, 0, 0.28);
-    /* Dark keeps the original optics — only the light theme was re-tuned. */
-    backdrop-filter: blur(20px) saturate(175%) contrast(104%);
-    -webkit-backdrop-filter: blur(20px) saturate(175%) contrast(104%);
-  }
-
-  /* Refraction is progressive enhancement for small desktop controls only.
-     The pseudo-layer stays behind semantic content, so text and focus rings
-     remain crisp and accessible. */
-  .liquid-glass-accent {
-    position: relative;
-    isolation: isolate;
-  }
-
-  @media (hover: hover) and (pointer: fine) {
-    @supports ((backdrop-filter: url("#liquid-glass-refract")) or (-webkit-backdrop-filter: url("#liquid-glass-refract"))) {
-      /* Apply refraction to the control itself. A negative-z pseudo-element
-         sits behind its parent's background and makes the displacement
-         invisible in Chromium/WebKit; backdrop-filter on the control bends
-         only what is behind it, while its label and icon stay crisp. */
-      .liquid-glass-accent {
-        backdrop-filter: url("#liquid-glass-refract") blur(12px) saturate(155%);
-        -webkit-backdrop-filter: url("#liquid-glass-refract") blur(12px) saturate(155%);
-      }
-
-      .liquid-glass-accent::before {
-        content: "";
-        position: absolute;
-        z-index: 0;
-        pointer-events: none;
-        inset: 1px;
-        border-radius: inherit;
-        opacity: 0.24;
-        background: linear-gradient(115deg, rgba(255, 255, 255, 0.28), transparent 38%, rgba(227, 111, 28, 0.08));
-        transition: opacity 180ms ease, transform 180ms ease;
-      }
-
-      .liquid-glass-accent > * {
-        position: relative;
-        z-index: 1;
-      }
-
-      .liquid-glass-accent:not(:disabled):hover::before {
-        opacity: 0.46;
-        transform: scale(1.01);
-      }
-    }
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    .liquid-glass,
-    .frosted-glass,
-    .liquid-glass-accent::before {
-      transition: none;
-    }
-  }
-  
-  /* Apple-style hairline border */
+  /* Apple-style hairline border, retinted to the brick hairline. */
   .border-hairline {
-    border: 1px solid rgba(0, 0, 0, 0.06);
+    border: 1px solid var(--border);
   }
-  
-  .dark .border-hairline {
-    border: 1px solid rgba(255, 255, 255, 0.1);
-  }
-  
+
   /* Apple-style press effect */
   .press-effect {
     transition: transform 0.1s ease-out;
@@ -411,12 +314,12 @@
   .press-effect:active {
     transform: scale(0.95);
   }
-  
+
   /* Tight headline tracking */
   .tracking-tight-apple {
     letter-spacing: -0.02em;
   }
-  
+
   .tracking-tight-apple-lg {
     letter-spacing: -0.025em;
   }
@@ -463,6 +366,13 @@
   .reader-word-selected {
     background-color: var(--primary);
     color: #fff !important;
+    border-color: var(--primary) !important;
+  }
+
+  /* Copy mode selection highlight (mobile). */
+  .token-copy-selected,
+  .reader-word-copy-selected {
+    background-color: color-mix(in srgb, var(--primary) 30%, transparent);
     border-color: var(--primary) !important;
   }
 
@@ -528,10 +438,8 @@
      sheet pins its columns to the page width (width:100%, not max-content) and
      sets --briklet-col-w to that width; clamping images to it keeps a wide
      image inside its own column instead of bleeding over the next page's text
-     (the sheet is clipped, so the overflow would be invisible). The definite
-     min() is also what used to prevent column-widening — that part is now
-     handled by the sheet width. Falls back to 100% in scrolled mode (var
-     unset). */
+     (the sheet is clipped, so the overflow would be invisible). Falls back to
+     100% in scrolled mode (var unset). */
   .reader-prose img {
     display: block;
     max-width: min(100%, var(--briklet-col-w, 100%));

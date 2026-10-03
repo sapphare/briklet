@@ -1,6 +1,6 @@
 name: CI
 
-# Runs on pushes/PRs to any branch. The 11 Node test suites import the .ts
+# Runs on pushes/PRs to any branch. The 13 Node test suites import the .ts
 # sources directly (Node type-stripping — needs Node ≥ 23.6), so the runner
 # pins a recent LTS with native TS support.
 on:
@@ -29,7 +29,7 @@ jobs:
       - name: Build
         run: npm run build
 
-      - name: Logic test suites (all 11)
+      - name: Logic test suites (all 13)
         run: npm test
 
       - name: Install Chromium

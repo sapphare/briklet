@@ -32,7 +32,7 @@ export default function ReaderSearch({
   const hasQuery = query.trim().length > 0;
 
   return (
-    <div className="reader-search liquid-glass-accent flex items-center gap-1.5 rounded-control border border-hairline bg-background/85 frosted-glass px-3 py-1.5 shadow-lg">
+    <div className="reader-search flex items-center gap-1.5 rounded-control border border-hairline bg-background px-3 py-1.5 brick-shadow-sm">
       <Search className="h-4 w-4 text-muted-foreground shrink-0" />
       <input
         autoFocus

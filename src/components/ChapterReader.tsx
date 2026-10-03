@@ -1,17 +1,16 @@
 import React, { useMemo, useRef, useState, useEffect, useLayoutEffect, useCallback } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
+import { AnimatePresence } from 'motion/react';
 import { ChevronLeft, ChevronRight, List, Search } from 'lucide-react';
 import { Button } from './ui/button';
 import { Popover, PopoverContent, PopoverTrigger } from './ui/popover';
 import { ScrollArea } from './ui/scroll-area';
-import { Badge } from './ui/badge';
 import { cn } from '../lib/utils';
 import { sanitizeHtml } from '../lib/sanitize';
 import { wrapWordsInHtml } from '../lib/chapterHtml';
-import { statusLabels, statusColorsReading } from '../lib/status';
-import { resolveTranslation } from '../lib/vocab';
+import { statusColorsReading } from '../lib/status';
 import { applyPhraseMarks, isPhrase } from '../lib/phrases';
 import { isRtlLanguage } from '../lib/rtl';
+import { canHover } from '../lib/pointer';
 import { findMatches, spansFromText, type SearchMatch } from '../lib/search';
 import ReaderSearch from './ReaderSearch';
 import type {
@@ -23,9 +22,10 @@ import type {
   WordAnnotation,
 } from '../types';
 import WordAnnotationDialog from './WordAnnotationDialog';
-import AnnotationImage from './AnnotationImage';
 import { useWordTap } from './useWordTap';
 import WordStatusArc, { type StatusArcAnchor } from './WordStatusArc';
+import WordInfoPopup, { type WordInfoAnchor } from './WordInfoPopup';
+import { elementAtTextOffset, firstVisibleWordElement, scrollElementToTop, textOffsetOf } from '../lib/readingAnchor';
 
 interface ChapterReaderProps {
   text: TextContent;
@@ -35,8 +35,9 @@ interface ChapterReaderProps {
   settings: Pick<AppSettings, 'fontSize' | 'lineHeight' | 'useBookFont' | 'readerMode' | 'doubleTapAction'>;
   initialChapterIndex?: number; // resume position
   initialScrollTop?: number;    // resume position (scrolled mode: pixels within the chapter)
+  initialAnchor?: number;       // resume position (scrolled mode: stable character offset)
   initialPageIndex?: number;    // resume position (paged mode: page within the chapter)
-  onProgress?: (chapterIndex: number, scrollTop: number, pageIndex?: number) => void;
+  onProgress?: (chapterIndex: number, scrollTop: number, pageIndex?: number, anchor?: number) => void;
   onSaveWord: (word: string, language: string, annotation: Partial<WordAnnotation>) => void;
 }
 
@@ -62,6 +63,7 @@ export default function ChapterReader({
   settings,
   initialChapterIndex,
   initialScrollTop,
+  initialAnchor,
   initialPageIndex,
   onProgress,
   onSaveWord,
@@ -83,6 +85,10 @@ export default function ChapterReader({
   const [selectedWord, setSelectedWord] = useState<string | null>(null);
   const [isAnnotationOpen, setIsAnnotationOpen] = useState(false);
   const [quickMenu, setQuickMenu] = useState<{ word: string; display: string; anchor: StatusArcAnchor } | null>(null);
+  // Touch has no hover: tapping an annotated word opens the compact info card
+  // the desktop gets on hover; the card is tapped again to open the editor.
+  const [mobileInfo, setMobileInfo] = useState<{ word: string; anchor: WordInfoAnchor } | null>(null);
+  const lastTapAnchorRef = useRef<WordInfoAnchor | null>(null);
 
   // Paged-mode state: current page + measured page count + page dimensions.
   const [pageIndex, setPageIndex] = useState(() => Math.max(0, initialPageIndex ?? 0));
@@ -134,6 +140,31 @@ export default function ChapterReader({
   onProgressRef.current = onProgress;
   const scrollTimerRef = useRef<number | null>(null);
   const restoredRef = useRef(false);
+
+  // Stable reading anchor: character offset (within the rendered chapter) of the
+  // word at the top of the scroll container. Survives font/viewport reflow,
+  // unlike raw scrollTop — see lib/readingAnchor.ts.
+  const scrollAnchor = (): number | undefined => {
+    const scroller = scrollRef.current;
+    const container = contentRef.current;
+    if (!scroller || !container) return undefined;
+    const el = firstVisibleWordElement(scroller, container, 'span[data-word]');
+    return el ? textOffsetOf(container, el) : undefined;
+  };
+
+  // Last position reported by the scroll debounce, used when the unmount save
+  // runs after the DOM is gone (refs then report no layout, so measuring would
+  // produce a bogus "end of chapter" anchor instead of the real position).
+  const lastScrollPosRef = useRef<{ scrollTop: number; anchor?: number } | null>(null);
+
+  /** The position to persist right now: measured while the reader is attached,
+      otherwise the last debounced reading. */
+  const scrollPosition = (): { scrollTop: number; anchor?: number } | null => {
+    const scroller = scrollRef.current;
+    const container = contentRef.current;
+    if (!scroller || !container || !scroller.isConnected) return lastScrollPosRef.current;
+    return { scrollTop: scroller.scrollTop, anchor: scrollAnchor() };
+  };
 
   // Resolve the annotation word for a word span — a span inside a saved phrase
   // belongs to the phrase (longest-match), otherwise to the single word.
@@ -363,14 +394,24 @@ export default function ChapterReader({
     restoredRef.current = false;
   }, [settings.readerMode]);
 
-  // Restore the saved scroll position once the first chapter's DOM is in place.
+  // Restore the saved position once the first chapter's DOM is in place.
   // useLayoutEffect: runs before paint, so resuming deep in a chapter doesn't
-  // flash the top of the chapter first.
+  // flash the top of the chapter first. The character anchor wins (survives
+  // reflow); raw scrollTop is the fallback for positions saved before anchors.
   useLayoutEffect(() => {
     if (restoredRef.current) return;
     restoredRef.current = true;
     const el = scrollRef.current;
-    if (el && initialScrollTop) el.scrollTop = initialScrollTop;
+    if (!el) return;
+    if (initialAnchor != null) {
+      const container = contentRef.current;
+      const target = container ? elementAtTextOffset(container, initialAnchor, 'span[data-word]') : null;
+      if (target) {
+        scrollElementToTop(el, target);
+        return;
+      }
+    }
+    if (initialScrollTop) el.scrollTop = initialScrollTop;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [wrappedHtml]);
 
@@ -385,7 +426,8 @@ export default function ChapterReader({
       if (readerModeRef.current === 'paged') {
         onProgressRef.current?.(chapterIndexRef.current, 0, pageIndexRef.current);
       } else {
-        onProgressRef.current?.(chapterIndexRef.current, scrollRef.current?.scrollTop ?? 0);
+        const pos = scrollPosition();
+        if (pos) onProgressRef.current?.(chapterIndexRef.current, pos.scrollTop, undefined, pos.anchor);
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -411,6 +453,7 @@ export default function ChapterReader({
     setPageIndex(0);
     clearHover();
     setQuickMenu(null);
+    setMobileInfo(null);
     progressDirtyRef.current = true;
     if (settings.readerMode === 'paged') {
       onProgressRef.current?.(idx, 0, 0);
@@ -430,6 +473,7 @@ export default function ChapterReader({
       // don't linger at stale coordinates.
       clearHover();
       setQuickMenu(null);
+      setMobileInfo(null);
       progressDirtyRef.current = true;
       onProgressRef.current?.(chapterIndexRef.current, 0, next);
       return;
@@ -591,11 +635,20 @@ export default function ChapterReader({
     setQuickMenu(null);
   };
 
-  const handleWordClick = (word: string) => {
+  const handleWordClick = (word: string, isTouch = false) => {
     setQuickMenu(null);
     // Drop the hover tooltip too — once the annotation dialog covers the word,
     // mouseleave never fires, so it would stay pinned (floating over the dialog).
     clearHover();
+    // Touch devices have no hover, so a tap on an annotated word shows the same
+    // compact info popup (word, translation, parent, status) instead of jumping
+    // straight into the editor. Unannotated/ignored words keep the old behavior.
+    const annotation = vocabulary[`${word}_${text.language}`];
+    if (isTouch && annotation && annotation.status !== 'ignore' && lastTapAnchorRef.current) {
+      setMobileInfo({ word, anchor: lastTapAnchorRef.current });
+      return;
+    }
+    setMobileInfo(null);
     setSelectedWord(word);
     setIsAnnotationOpen(true);
   };
@@ -679,6 +732,10 @@ export default function ChapterReader({
     }
     const span = wordFromEvent(e);
     if (span) {
+      // Capture the word's box now (the tap may be deferred for the double-tap
+      // window) so the info popup can anchor to it.
+      const rect = span.getBoundingClientRect();
+      lastTapAnchorRef.current = { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
       handleWordTap(
         wordFromSpan(span),
         lastPointerWasTouchRef.current || window.matchMedia('(pointer: coarse)').matches,
@@ -733,6 +790,7 @@ export default function ChapterReader({
     const display = span.dataset.phrase ? word : (span.dataset.display || word);
     longPressTimerRef.current = window.setTimeout(() => {
       const rect = span.getBoundingClientRect();
+      setMobileInfo(null);
       setQuickMenu({
         word,
         display,
@@ -743,6 +801,12 @@ export default function ChapterReader({
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    // A real mouse move (touch compat events do not produce pointermove)
+    // re-enables hover on hybrid touch+mouse devices.
+    if (e.pointerType !== 'touch') lastPointerWasTouchRef.current = false;
+    // While the status ring is open the SAME finger owns the gesture: it drags
+    // toward a status chip, so no page turn and no phrase selection may fire.
+    if (quickMenu) return;
     const start = longPressStartRef.current;
     if (start && Math.hypot(e.clientX - start.x, e.clientY - start.y) > 10) {
       longPressStartRef.current = null;
@@ -774,6 +838,8 @@ export default function ChapterReader({
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     cancelLongPress();
     longPressStartRef.current = null;
+    // The ring handles its own release (WordStatusArc listens on the window).
+    if (quickMenu) return;
     // Phrase drag-select commit (no-op for a plain tap — no range formed).
     if (dragAnchorOrdinalRef.current !== null) commitSelection();
     const sw = swipeRef.current;
@@ -795,6 +861,10 @@ export default function ChapterReader({
   // handlers). The tooltip itself is delayed by the hover-intent timer so
   // sweeping across a line doesn't flicker it word-to-word.
   const handleMouseOver = (e: React.MouseEvent<HTMLDivElement>) => {
+    // Touch devices get the tap info card: a tap fires synthesized
+    // mouseover/mouseenter events, and the desktop hover tooltip must not open
+    // alongside the card. A real mouse move clears the flag again.
+    if (lastPointerWasTouchRef.current || !canHover()) return;
     const span = wordFromEvent(e);
     if (span) {
       const word = wordFromSpan(span);
@@ -857,6 +927,9 @@ export default function ChapterReader({
   // Ignored words are opted out of learning — no hover tooltip for them.
   const hoverShown = hoveredAnn && hoveredAnn.status !== 'ignore'
     ? hoveredAnn
+    : undefined;
+  const mobileAnnotation = mobileInfo
+    ? vocabulary[`${mobileInfo.word}_${text.language}`]
     : undefined;
   // Only read layout when the tooltip will actually render — a rect read on a
   // huge multicol sheet forces a full layout pass of the whole chapter, which
@@ -1037,19 +1110,25 @@ export default function ChapterReader({
         /* Scrolled mode (original reader) */
         <div
           ref={scrollRef}
+          data-slot="reader-scroll"
           className="flex-1 overflow-auto px-3 sm:px-6 md:px-12 lg:px-16 pb-32"
           onScroll={() => {
             setQuickMenu(null);
+            setMobileInfo(null);
             clearHover();
             progressDirtyRef.current = true;
             if (scrollTimerRef.current !== null) window.clearTimeout(scrollTimerRef.current);
             scrollTimerRef.current = window.setTimeout(() => {
-              onProgressRef.current?.(chapterIndexRef.current, scrollRef.current?.scrollTop ?? 0);
+              const pos = scrollPosition();
+              if (!pos) return;
+              lastScrollPosRef.current = pos;
+              onProgressRef.current?.(chapterIndexRef.current, pos.scrollTop, undefined, pos.anchor);
             }, 400);
           }}
         >
           <div
             ref={contentRef}
+            data-slot="reader-content"
             dir={isRtl ? 'rtl' : undefined}
             className="max-w-3xl mx-auto bg-card p-5 sm:p-8 md:p-12 rounded-2xl sm:rounded-3xl border border-hairline shadow-sm reader-prose"
             style={proseStyle}
@@ -1059,45 +1138,35 @@ export default function ChapterReader({
         </div>
       )}
 
-      {/* Hover tooltip (annotated, non-ignored words only). Stable key: moving
-          between adjacent words updates the tooltip in place instead of
-          re-running the enter/exit fade for every word. */}
+      {/* Info card — desktop hover tooltip and the same card on touch taps.
+          Stable key: moving between adjacent words updates the card in place
+          instead of re-running the enter/exit fade for every word. */}
       <AnimatePresence>
         {hoveredWord && hoverIntent && hoverShown && hoverRect && (
-          <motion.div
+          <WordInfoPopup
             key="chapter-reader-tooltip"
-            initial={{ opacity: 0, y: 5, scale: 0.95 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 5, scale: 0.95 }}
-            transition={{ duration: 0.15 }}
-            className="fixed z-[100] w-52 -translate-x-1/2 -translate-y-full bg-card border border-hairline rounded-2xl shadow-xl p-3 text-sm pointer-events-none"
-            style={{ left: hoverRect.left + hoverRect.width / 2, top: hoverRect.top - 8 }}
-          >
-            <div className="font-bold border-b border-hairline pb-1 mb-1 truncate tracking-tight-apple">
-              {hoverShown.word}
-            </div>
-            {hoverShown.imageUrl && (
-              <AnnotationImage
-                url={hoverShown.imageUrl}
-                className="mb-2 h-24 w-full rounded-lg border border-hairline object-cover"
-              />
-            )}
-            <div className="text-primary font-medium line-clamp-2">{resolveTranslation(vocabulary, hoverShown)}</div>
-            {hoverShown.parentWord && (
-              <div className="text-[10px] text-muted-foreground mt-1 italic flex items-center gap-1">
-                <span className="opacity-60">Parent:</span>
-                <span className="font-medium text-foreground">{hoverShown.parentWord}</span>
-              </div>
-            )}
-            {/* 'new' words are the not-yet-seen default — no category badge to show */}
-            {hoverShown.status !== 'new' && (
-              <div className="mt-2 flex gap-1">
-                <Badge variant="outline" className={cn("text-[9px] px-1 py-0 h-4 rounded-full", statusColorsReading[hoverShown.status])}>
-                  {statusLabels[hoverShown.status]}
-                </Badge>
-              </div>
-            )}
-          </motion.div>
+            annotation={hoverShown}
+            vocabulary={vocabulary}
+            anchor={hoverRect}
+          />
+        )}
+      </AnimatePresence>
+      <AnimatePresence>
+        {mobileInfo && mobileAnnotation && (
+          <WordInfoPopup
+            key="chapter-reader-info"
+            interactive
+            annotation={mobileAnnotation}
+            vocabulary={vocabulary}
+            anchor={mobileInfo.anchor}
+            onActivate={() => {
+              const word = mobileInfo.word;
+              setMobileInfo(null);
+              setSelectedWord(word);
+              setIsAnnotationOpen(true);
+            }}
+            onDismiss={() => setMobileInfo(null)}
+          />
         )}
       </AnimatePresence>
 
@@ -1116,7 +1185,7 @@ export default function ChapterReader({
       />
 
       {/* Prev / Next nav (pages in paged mode, chapters in scrolled mode) */}
-      <div className="reader-bottom-safe liquid-glass-accent fixed left-1/2 -translate-x-1/2 z-30 flex items-center gap-1 frosted-glass bg-background/85 border border-hairline rounded-full px-2 py-1.5 shadow-lg">
+      <div className="reader-bottom-safe fixed left-1/2 -translate-x-1/2 z-30 flex items-center gap-1 bg-background border border-hairline rounded-control px-2 py-1.5 brick-shadow">
         <Button
           variant="ghost"
           size="sm"
@@ -1154,6 +1223,7 @@ export default function ChapterReader({
         language={text.language}
         contextLabel="from current text"
         sourceTextId={text.id}
+        texts={[] as TextContent[]} // ChapterReader doesn't have access to all texts; context extraction only works in ReadingView
         onSave={(word, annotation) => onSaveWord(word, text.language, annotation)}
       />
     </div>

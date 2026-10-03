@@ -10,7 +10,14 @@ export const getLastBackupTime = (): number => {
   return Number.isFinite(ts) && ts <= Date.now() ? ts : 0;
 };
 
-export const downloadBackup = (state: AppState) => {
+/**
+ * Download a JSON backup. Only the durable data is written — screen filters
+ * and reading positions are device-local UI state, not part of a backup, so
+ * callers don't have to supply the rest of AppState.
+ */
+export const downloadBackup = (
+  state: Pick<AppState, 'texts' | 'vocabulary' | 'languages' | 'settings'>,
+) => {
   const data = {
     texts: state.texts,
     vocabulary: state.vocabulary,

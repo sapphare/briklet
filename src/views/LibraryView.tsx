@@ -1,7 +1,7 @@
 import { useState, useRef, useMemo, useEffect, type DragEvent } from 'react';
 import { useApp } from '../context/AppContext';
 import { useToast } from '../App';
-import { TextContent, WordAnnotation, BookChapter } from '../types';
+import { TextContent, WordAnnotation, BookChapter, type BookCompletion, type LibraryCompletionFilter } from '../types';
 import LibraryCard from '../components/LibraryCard';
 import { Button } from '../components/ui/button';
 import { Input } from '../components/ui/input';
@@ -29,7 +29,9 @@ import { cn } from '../lib/utils';
 import { parseBookFile, BookFormat, chunkPlainText, MAX_CHAPTER_CHARS } from '../lib/books';
 import { downscaleImageToDataUrl } from '../lib/images';
 import { isRtlLanguage } from '../lib/rtl';
-import { calculateTextProgress } from '../lib/progress';
+import { textWordCoverage } from '../lib/progress';
+import { completionFromCoverage, completionLabels } from '../lib/bookStatus';
+import { safeLanguageFilter } from '../lib/preferences';
 import PageLayout from '../components/PageLayout';
 import PageHeader from '../components/PageHeader';
 
@@ -44,14 +46,24 @@ interface LibraryViewProps {
 }
 
 export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport }: LibraryViewProps) {
-  const { texts, languages, addText, updateText, deleteText, vocabulary, readingProgress } = useApp();
+  const {
+    texts, languages, addText, updateText, deleteText, vocabulary, readingProgress,
+    preferences, updatePreferences,
+  } = useApp();
   const { addToast } = useToast();
   const [isAddDialogOpen, setIsAddDialogOpen] = useState(false);
   const [editingText, setEditingText] = useState<TextContent | null>(null);
   const [textToDelete, setTextToDelete] = useState<TextContent | null>(null);
   const [deleteAnnotations, setDeleteAnnotations] = useState(false);
+  // Transient: not persisted (see lib/preferences.ts for why).
   const [searchQuery, setSearchQuery] = useState('');
-  const [langFilter, setLangFilter] = useState<string>('all');
+  // Persisted, screen-specific list filters — Library's language and completion
+  // choice survive navigation and restart, independently of Vocabulary's.
+  const langFilter = safeLanguageFilter(preferences.libraryLanguage, languages);
+  const completionFilter = preferences.libraryCompletion;
+  const setLangFilter = (value: string) => updatePreferences({ libraryLanguage: value });
+  const setCompletionFilter = (value: LibraryCompletionFilter) =>
+    updatePreferences({ libraryCompletion: value });
   const [isImporting, setIsImporting] = useState(false);
   // Quick cover swap from the card "..." menu (no dialog hop).
   const cardCoverInputRef = useRef<HTMLInputElement>(null);
@@ -301,9 +313,15 @@ export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport }:
 
   // Memoized so typing in the search box (or any re-render) doesn't re-tokenize
   // every book's full content + recompute progress for every card.
+  //
+  // Cost control: language + search are plain string checks, so they run first
+  // and only the surviving texts get their content tokenized. Each survivor is
+  // tokenized ONCE — the same coverage pair feeds the progress bar and the
+  // word-processing status, so they can never disagree and no book is scanned
+  // twice.
   const libraryData = useMemo(() => {
     const q = searchQuery.toLowerCase();
-    const filtered = texts.filter(t => {
+    const narrowed = texts.filter(t => {
       const matchesSearch =
         t.title.toLowerCase().includes(q) ||
         t.content.toLowerCase().includes(q);
@@ -311,10 +329,28 @@ export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport }:
       return matchesSearch && matchesLang;
     });
     const progress: Record<string, number> = {};
-    for (const t of filtered) progress[t.id] = calculateTextProgress(t.content, t.language, vocabulary);
-    return { filtered, progress };
+    const completion: Record<string, BookCompletion> = {};
+    const filtered: TextContent[] = [];
+    for (const t of narrowed) {
+      const coverage = textWordCoverage(t.content, t.language, vocabulary);
+      progress[t.id] = coverage.total === 0
+        ? 0
+        : Math.round((coverage.annotated / coverage.total) * 100);
+      const status = completionFromCoverage(coverage.total, coverage.annotated);
+      completion[t.id] = status;
+      if (completionFilter === 'all' || status === completionFilter) filtered.push(t);
+    }
+    return { filtered, progress, completion };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [texts, searchQuery, langFilter, vocabulary]);
+  }, [texts, searchQuery, langFilter, completionFilter, vocabulary]);
+
+  /** Completion-filter options, in the order the statuses progress. */
+  const completionOptions: { value: LibraryCompletionFilter; label: string }[] = [
+    { value: 'all', label: 'All statuses' },
+    { value: 'not-started', label: completionLabels['not-started'] },
+    { value: 'in-progress', label: completionLabels['in-progress'] },
+    { value: 'finished', label: completionLabels.finished },
+  ];
 
   return (
     <PageLayout
@@ -350,21 +386,24 @@ export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport }:
         )}
       />
 
-      <div className="flex flex-col gap-4 rounded-xl border border-border/70 bg-card p-4 md:flex-row md:items-center md:justify-between">
-        <div className="flex flex-wrap items-center gap-3">
-          <div className="relative w-full md:w-80">
-            <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-            <Input 
-              placeholder="Search texts..." 
-              className="pl-10"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-            />
-          </div>
+      {/* Filter panel: Search on top, then the language + word-processing
+          status pair, then the mobile action row (desktop keeps them in the
+          header). Stacked on narrow screens, side by side when there's room. */}
+      <div className="flex flex-col gap-4 rounded-xl border border-border/70 bg-card p-4">
+        <div className="relative w-full">
+          <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+          <Input 
+            placeholder="Search texts..." 
+            className="pl-10"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+          />
+        </div>
 
+        <div className="grid gap-3 sm:grid-cols-2 md:max-w-lg">
           {/* Language filter */}
           <Select value={langFilter} onValueChange={(val) => setLangFilter(val ?? 'all')}>
-            <SelectTrigger className="w-44">
+            <SelectTrigger aria-label="Library language filter" className="w-full">
               <SelectValue placeholder="All languages" />
             </SelectTrigger>
             <SelectContent>
@@ -374,9 +413,25 @@ export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport }:
               ))}
             </SelectContent>
           </Select>
+
+          {/* Word-processing status (NOT reading progress) — how much of the
+              text's vocabulary has been classified. */}
+          <Select
+            value={completionFilter}
+            onValueChange={(val) => setCompletionFilter((val ?? 'all') as LibraryCompletionFilter)}
+          >
+            <SelectTrigger aria-label="Library status filter" className="w-full">
+              <SelectValue placeholder="All statuses" />
+            </SelectTrigger>
+            <SelectContent>
+              {completionOptions.map(option => (
+                <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
         </div>
 
-        <div className="flex items-center gap-2 md:hidden">
+        <div className="flex flex-wrap items-center gap-2 md:hidden">
           <input
             ref={fileInputRef}
             type="file"
@@ -578,17 +633,37 @@ export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport }:
             <BookOpen className="h-10 w-10 text-muted-foreground" />
           </div>
           <div className="space-y-2">
-            <h3 className="text-xl font-semibold tracking-tight-apple">No texts found</h3>
-            <p className="text-muted-foreground text-base">Add your first text to start learning.</p>
+            <h3 className="text-xl font-semibold tracking-tight-apple">
+              {texts.length === 0 ? 'No texts found' : 'No texts match these filters'}
+            </h3>
+            <p className="text-muted-foreground text-base">
+              {texts.length === 0
+                ? 'Add your first text to start learning.'
+                : 'Try a different language or status.'}
+            </p>
           </div>
-          <Button onClick={openAddDialog} size="lg">
-            Add Text
-          </Button>
+          {texts.length === 0 ? (
+            <Button onClick={openAddDialog} size="lg">
+              Add Text
+            </Button>
+          ) : (
+            <Button
+              variant="outline"
+              size="lg"
+              onClick={() => {
+                setSearchQuery('');
+                updatePreferences({ libraryLanguage: 'all', libraryCompletion: 'all' });
+              }}
+            >
+              Clear filters
+            </Button>
+          )}
         </motion.div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 lg:gap-6">
           {libraryData.filtered.map((text, index) => {
             const progress = libraryData.progress[text.id] ?? 0;
+            const completion = libraryData.completion[text.id] ?? 'not-started';
             const langName = languages.find(l => l.id === text.language)?.name || text.language;
             
             return (
@@ -601,6 +676,7 @@ export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport }:
                 <LibraryCard
                   text={text}
                   progress={progress}
+                  completion={completion}
                   langName={langName}
                   hasProgress={!!readingProgress[text.id]}
                   onOpen={() => onOpenText(text.id)}

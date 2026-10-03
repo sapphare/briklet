@@ -1,14 +1,35 @@
 node_modules/
 build/
 dist/
+dist-single/
 coverage/
 playwright-report/
 test-results/
 .DS_Store
+.freebuff/
+.idea/
+.vscode/
+.venv/
+__pycache__/
+*.py[cod]
 *.log
 .env
+.env.*
+!.env.example
+!.env.*.example
+
+# Credentials and signing material — keep these outside Git
+*.jks
+*.keystore
+*.p12
+*.pem
+*.mobileprovision
+google-services.json
+GoogleService-Info.plist
 # Root build artifacts (the Android APK copied up from android/app/build)
 briklet-debug.apk
+briklet-unsigned.ipa
+Briklet-macOS.zip
 
 # Nested git repo — brikleeet-new keeps its own history and remote
 brikleeet-new/
@@ -25,3 +46,4 @@ android/app/build/
 # Root distributable packages (rebuilt on demand)
 *.zip
 *.ipa
+*.dmg

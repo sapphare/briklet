@@ -14,31 +14,30 @@ async function openSettings(page: Page, mobile: boolean) {
   }
 }
 
-async function expectGlassSurface(locator: Locator) {
+// Brick chrome is a flat opaque surface with a warm hairline — never glass.
+async function expectBrickSurface(locator: Locator) {
   await expect(locator).toBeVisible();
   const styles = await locator.evaluate((element) => {
     const style = getComputedStyle(element);
     return {
       backdropFilter: style.backdropFilter || style.getPropertyValue('-webkit-backdrop-filter'),
       backgroundImage: style.backgroundImage,
-      isolation: style.isolation,
     };
   });
-  expect(styles.backdropFilter).toContain('blur(');
-  expect(styles.backgroundImage).toContain('linear-gradient');
-  expect(styles.isolation).toBe('isolate');
+  expect(styles.backdropFilter).toBe('none');
+  expect(styles.backgroundImage).toBe('none');
 }
 
 test.beforeEach(async ({ page }) => {
   await useLightTheme(page);
 });
 
-test('Liquid Glass and responsive Settings contract', async ({ page, viewport }) => {
+test('Flat brick chrome and responsive Settings contract', async ({ page, viewport }) => {
   const mobile = Boolean(viewport && viewport.width < 768);
   await openSettings(page, mobile);
 
-  const header = page.locator('header.frosted-glass');
-  await expectGlassSurface(header);
+  const header = page.locator('header');
+  await expectBrickSurface(header);
   await expect(page.getByText('Data Management', { exact: true })).toHaveCount(0);
   const exportButton = page.getByRole('button', { name: 'Export Backup' });
   const importButton = page.getByRole('button', { name: 'Import Backup' });
@@ -46,7 +45,7 @@ test('Liquid Glass and responsive Settings contract', async ({ page, viewport })
   await expect(importButton).toHaveCount(1);
 
   if (mobile) {
-    await expectGlassSurface(page.locator('nav.frosted-glass'));
+    await expectBrickSurface(page.locator('nav.app-bottom-bar'));
     await exportButton.scrollIntoViewIfNeeded();
 
     const [exportBox, importBox] = await Promise.all([exportButton.boundingBox(), importButton.boundingBox()]);
@@ -57,24 +56,22 @@ test('Liquid Glass and responsive Settings contract', async ({ page, viewport })
     expect(importBox!.y).toBeGreaterThan(exportBox!.y + exportBox!.height - 1);
     expect(Math.abs(exportBox!.width - importBox!.width)).toBeLessThanOrEqual(1);
   } else {
-    const sidebar = page.locator('aside.frosted-glass');
-    await expectGlassSurface(sidebar);
+    const sidebar = page.locator('aside');
+    await expectBrickSurface(sidebar);
+    await expect(sidebar).toHaveCSS('border-right-color', 'rgb(229, 226, 209)');
 
-    const addLanguage = page.getByRole('button', { name: 'Add Language' });
-    const beforeHover = await addLanguage.evaluate((element) => getComputedStyle(element).filter);
-    await addLanguage.hover();
-    await expect.poll(() => addLanguage.evaluate((element) => getComputedStyle(element).filter))
-      .not.toBe(beforeHover);
-
-    await addLanguage.click();
-    await expectGlassSurface(page.getByRole('dialog'));
-    await expect(page.locator('#liquid-glass-refract')).toHaveCount(1);
+    await page.getByRole('button', { name: 'Add Language' }).click();
+    await expectBrickSurface(page.getByRole('dialog'));
     await page.getByRole('button', { name: 'Cancel' }).click();
 
     await page.getByRole('button', { name: 'Toggle theme' }).click();
     await expect(page.locator('html')).toHaveClass(/dark/);
-    await expectGlassSurface(sidebar);
+    await expectBrickSurface(sidebar);
+    await expect(sidebar).toHaveCSS('border-right-color', 'rgb(42, 42, 38)');
   }
+
+  // The refraction filter existed only for the glass treatment.
+  await expect(page.locator('#liquid-glass-refract')).toHaveCount(0);
 
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
   expect(overflow).toBeLessThanOrEqual(1);

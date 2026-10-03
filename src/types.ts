@@ -1,5 +1,32 @@
 export type LearningStatus = 'new' | 'learning-1' | 'learning-2' | 'learning-3' | 'known' | 'ignore';
 
+/**
+ * Word-processing status of a text — how much of its vocabulary has been
+ * marked/classified. This is NOT reading position: it is driven entirely by
+ * annotations (reaching the last page changes nothing, marking every word can
+ * finish a text you never reached the end of).
+ */
+export type BookCompletion = 'not-started' | 'in-progress' | 'finished';
+
+/** Library completion filter — 'all' plus the three word-processing states. */
+export type LibraryCompletionFilter = 'all' | BookCompletion;
+
+/**
+ * Screen-specific list filter selections, persisted with the app state so each
+ * page reopens exactly how the user left it. Library and Vocabulary remember
+ * their own language independently. Transient things (search text, dialogs,
+ * selected words) are deliberately NOT here.
+ */
+export interface ViewPreferences {
+  libraryLanguage: string;                 // 'all' | language id
+  libraryCompletion: LibraryCompletionFilter;
+  vocabularyLanguage: string;              // 'all' | language id
+  vocabularyStatus: string;                // 'all' | LearningStatus
+  reviewLanguage: string;                  // 'all' | language id
+  reviewStatus: string;                    // 'all' | LearningStatus
+  statsLanguage: string;                   // 'all' | language id
+}
+
 /** Action performed when a reader word is double-tapped on a touch screen. */
 export type DoubleTapAction =
   | 'ignore'
@@ -22,6 +49,7 @@ export interface WordAnnotation {
   language: string;
   sourceTextId?: string;
   parentWord?: string; // Link to a base form/lemma
+  usageContext?: string; // User-added context about how the word was used
   // Spaced-repetition scheduling (SM-2 style)
   repetitions?: number;    // consecutive correct answers
   interval?: number;       // days until next review
@@ -63,6 +91,14 @@ export interface ReadingProgress {
   chapterIndex: number; // -1 = flat/token mode, >= 0 = chapter reader
   scrollTop: number;     // scrolled mode: pixels within the chapter (paged mode: unused, 0)
   pageIndex?: number;    // paged mode: page within the chapter (resume position)
+  /**
+   * Stable content anchor: the character offset of the first visible word in
+   * the chapter's text (chapterIndex >= 0) or the whole text (token mode).
+   * Resume prefers this over raw pixels so a font-size / viewport / orientation
+   * change no longer destroys the position. Absent on older saved states — the
+   * reader falls back to scrollTop / pageIndex.
+   */
+  anchor?: number;
   updatedAt: number;
 }
 
@@ -99,5 +135,7 @@ export interface AppState {
   vocabulary: Record<string, WordAnnotation>; // key is word.toLowerCase() + language
   languages: LanguageConfig[];
   settings: AppSettings;
+  /** Persisted per-screen list filters (not transient UI state). */
+  preferences: ViewPreferences;
   readingProgress: Record<string, ReadingProgress>; // textId → last position
 }

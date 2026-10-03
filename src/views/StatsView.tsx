@@ -27,12 +27,22 @@ import {
   CheckCircle2, 
   TrendingUp, 
   BarChart3,
+  Globe,
 } from 'lucide-react';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '../components/ui/select';
 import { format, startOfDay, eachDayOfInterval, subDays, isSameDay, startOfMonth } from 'date-fns';
 import PageHeader from '../components/PageHeader';
 import PageLayout from '../components/PageLayout';
 import { statusChartColors } from '../lib/status';
+import { safeLanguageFilter } from '../lib/preferences';
 import { cn } from '../lib/utils';
+import type { LanguageConfig } from '../types';
 
 // Briklet orange — the dominant chart color (no more generic blue).
 const ORANGE = '#E36F1C';
@@ -55,28 +65,79 @@ function ChartTooltip({ active, payload, label, valueLabel = 'words' }: ChartToo
   );
 }
 
+/**
+ * The language scope selector. PageHeader renders desktop-only (the mobile top
+ * bar carries the page name), so the same control is mounted twice: inside the
+ * desktop header actions and in a phone-only row below it.
+ */
+function LanguageFilter({ value, onChange, languages }: {
+  value: string;
+  onChange: (value: string) => void;
+  languages: LanguageConfig[];
+}) {
+  return (
+    <Select value={value} onValueChange={(val) => onChange(val ?? 'all')}>
+      <SelectTrigger className="w-full md:min-w-[180px]">
+        <Globe className="h-4 w-4" />
+        <SelectValue placeholder="All Languages" />
+      </SelectTrigger>
+      <SelectContent>
+        <SelectItem value="all">All Languages</SelectItem>
+        {languages.map(l => (
+          <SelectItem key={l.id} value={l.id}>{l.name}</SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  );
+}
+
 export default function StatsView() {
-  const { vocabulary, texts } = useApp();
-  const vocabList = useMemo(() => Object.values(vocabulary), [vocabulary]);
+  const { vocabulary, texts, languages, preferences, updatePreferences } = useApp();
+  // Every number on the page describes this selection — "All Languages" by
+  // default. Persisted per screen, so Stats keeps its own language filter.
+  const langFilter = safeLanguageFilter(preferences.statsLanguage, languages);
+  const setLangFilter = (value: string) => updatePreferences({ statsLanguage: value });
+
+  const vocabList = useMemo(() => {
+    const all = Object.values(vocabulary);
+    return langFilter === 'all' ? all : all.filter(v => v.language === langFilter);
+  }, [vocabulary, langFilter]);
+
+  // ONE pass over the in-scope vocabulary supplies the KPIs, the status tallies
+  // and the per-day buckets every chart reads. (Each chart used to walk the
+  // whole list once per day, i.e. O(days × words) work on every render.)
+  const stats = useMemo(() => {
+    const byDay = new Map<number, number>();
+    const monthStart = startOfMonth(new Date()).getTime();
+    let known = 0;
+    let learning = 0;
+    let createdThisMonth = 0;
+    let earliest = Infinity;
+    for (const v of vocabList) {
+      const created = new Date(v.createdAt);
+      const day = startOfDay(created).getTime();
+      byDay.set(day, (byDay.get(day) ?? 0) + 1);
+      if (day < earliest) earliest = day;
+      if (v.status === 'known') known++;
+      else if (v.status.startsWith('learning')) learning++;
+      // 'new' and 'ignore' are not categories, so they stay out of the tallies.
+      if (created.getTime() >= monthStart) createdThisMonth++;
+    }
+    return { byDay, known, learning, createdThisMonth, earliest, total: vocabList.length };
+  }, [vocabList]);
 
   // Vocabulary Distribution — learning-status categories only. 'new' words are
   // the not-yet-seen default state (not a category), so like ignored words they
   // stay out of the distribution until they get a real learning status.
   // Percentages are of the CATEGORIZED total so the ring stays full.
   const distribution = useMemo(() => {
-    let known = 0, learning = 0;
-    for (const v of vocabList) {
-      if (v.status === 'ignore' || v.status === 'new') continue;
-      if (v.status === 'known') known++;
-      else learning++;
-    }
-    const total = known + learning;
+    const total = stats.known + stats.learning;
     const pct = (n: number) => (total === 0 ? 0 : Math.round((n / total) * 100));
     return [
-      { key: 'known', label: 'Known', count: known, pct: pct(known), color: statusChartColors.known },
-      { key: 'learning', label: 'Learning', count: learning, pct: pct(learning), color: statusChartColors['learning-1'] },
+      { key: 'known', label: 'Known', count: stats.known, pct: pct(stats.known), color: statusChartColors.known },
+      { key: 'learning', label: 'Learning', count: stats.learning, pct: pct(stats.learning), color: statusChartColors['learning-1'] },
     ];
-  }, [vocabList]);
+  }, [stats]);
 
   // Donut radius must fit its column: at desktop the distribution card is only
   // ~2/5 of the grid, and the chart's column can be narrower than a fixed 88px
@@ -102,55 +163,50 @@ export default function StatsView() {
     const start = subDays(end, 13);
     return eachDayOfInterval({ start, end }).map(day => ({
       date: format(day, 'MMM d'),
-      newWords: vocabList.filter(v => isSameDay(new Date(v.createdAt), day)).length,
+      newWords: stats.byDay.get(day.getTime()) ?? 0,
       isToday: isSameDay(day, end),
     }));
-  }, [vocabList]);
+  }, [stats]);
 
   const activityTotal = useMemo(
     () => activityData.reduce((sum, d) => sum + d.newWords, 0),
     [activityData],
   );
 
-  // Cumulative Growth Data — last 30 days of the running total.
+  // Cumulative Growth Data — the running total for the last 30 days.
   const growthData = useMemo(() => {
-    const sortedVocab = [...vocabList].sort((a, b) => a.createdAt - b.createdAt);
-    if (sortedVocab.length === 0) return [];
-
+    if (stats.total === 0 || !Number.isFinite(stats.earliest)) return [];
     const days = eachDayOfInterval({
-      start: startOfDay(new Date(sortedVocab[0].createdAt)),
+      start: new Date(stats.earliest),
       end: startOfDay(new Date()),
     });
-
     let cumulative = 0;
     return days.map(day => {
-      cumulative += sortedVocab.filter(v => isSameDay(new Date(v.createdAt), day)).length;
+      cumulative += stats.byDay.get(day.getTime()) ?? 0;
       return { date: format(day, 'MMM d'), total: cumulative };
     }).slice(-30);
-  }, [vocabList]);
-
-  const addedThisMonth = useMemo(
-    () => vocabList.filter(v => new Date(v.createdAt) >= startOfMonth(new Date())).length,
-    [vocabList],
-  );
-
-  const stats = {
-    totalTexts: texts.length,
-    totalVocab: vocabList.length,
-    knownWords: vocabList.filter(v => v.status === 'known').length,
-    learningWords: vocabList.filter(v => v.status.startsWith('learning')).length,
-  };
+  }, [stats]);
 
   const kpis = [
-    { label: 'Texts', value: stats.totalTexts, sub: 'Uploaded reading materials', icon: BookOpen, chip: 'bg-primary/10', color: 'text-primary' },
-    { label: 'Total Words', value: stats.totalVocab, sub: 'Unique words annotated', icon: Table, chip: 'bg-primary/10', color: 'text-primary' },
-    { label: 'Known', value: stats.knownWords, sub: 'Words marked as known', icon: CheckCircle2, chip: 'bg-green-500/10', color: 'text-green-500' },
-    { label: 'Learning', value: stats.learningWords, sub: 'Words currently in review', icon: TrendingUp, chip: 'bg-primary/10', color: 'text-primary' },
+    { label: 'Texts', value: texts.length, sub: 'Uploaded reading materials', icon: BookOpen, chip: 'bg-primary/10', color: 'text-primary' },
+    { label: 'Total Words', value: stats.total, sub: 'Unique words annotated', icon: Table, chip: 'bg-primary/10', color: 'text-primary' },
+    { label: 'Known', value: stats.known, sub: 'Words marked as known', icon: CheckCircle2, chip: 'bg-green-500/10', color: 'text-green-500' },
+    { label: 'Learning', value: stats.learning, sub: 'Words currently in review', icon: TrendingUp, chip: 'bg-primary/10', color: 'text-primary' },
   ];
 
   return (
     <PageLayout>
-      <PageHeader icon={BarChart3} title="Statistics" subtitle="Understand your vocabulary and learning progress." />
+      <PageHeader
+        icon={BarChart3}
+        title="Statistics"
+        subtitle="Understand your vocabulary and learning progress."
+        actions={<LanguageFilter value={langFilter} onChange={setLangFilter} languages={languages} />}
+      />
+
+      {/* Phones get the selector in its own row. */}
+      <div className="md:hidden">
+        <LanguageFilter value={langFilter} onChange={setLangFilter} languages={languages} />
+      </div>
 
       {/* KPI cards */}
       <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
@@ -258,7 +314,7 @@ export default function StatsView() {
                 <CardDescription>Cumulative unique words over time</CardDescription>
               </div>
               <span className="rounded-full bg-primary/10 px-3 py-1 text-xs font-medium text-primary">
-                +{addedThisMonth} this month
+                +{stats.createdThisMonth} this month
               </span>
             </div>
           </CardHeader>

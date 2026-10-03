@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect } from 'react';
+import { useState, useMemo, useEffect, useRef } from 'react';
 import { useApp } from '../context/AppContext';
 import { useToast } from '../App';
 import { Button } from '../components/ui/button';
@@ -41,6 +41,7 @@ import { Switch } from '../components/ui/switch';
 import { cn } from '../lib/utils';
 import { WordAnnotation, LearningStatus } from '../types';
 import { applySrs, isDue } from '../lib/srs';
+import { safeLanguageFilter } from '../lib/preferences';
 import { statusOrder } from '../lib/status';
 import { motion, AnimatePresence } from 'motion/react';
 import PageHeader from '../components/PageHeader';
@@ -65,7 +66,7 @@ interface ReviewViewProps {
 }
 
 export default function ReviewView({ autoStartKey, onReviewingChange }: ReviewViewProps) {
-  const { vocabulary, languages, saveWord, settings, updateSettings } = useApp();
+  const { vocabulary, languages, saveWord, settings, updateSettings, preferences, updatePreferences } = useApp();
   const { addToast } = useToast();
   const [isReviewing, setIsReviewing] = useState(false);
   const [deck, setDeck] = useState<WordAnnotation[]>([]);
@@ -73,9 +74,12 @@ export default function ReviewView({ autoStartKey, onReviewingChange }: ReviewVi
   const [sessionStats, setSessionStats] = useState({ correct: 0, incorrect: 0, leveledUp: 0 });
   const [remainingIndices, setRemainingIndices] = useState<number[]>([]);
 
-  // Filter state
-  const [langFilter, setLangFilter] = useState<string>('all');
-  const [statusFilter, setStatusFilter] = useState<string>('all');
+  // Persisted, screen-specific filters (deck language + status survive
+  // navigation and restart); the transient session state stays local.
+  const langFilter = safeLanguageFilter(preferences.reviewLanguage, languages);
+  const statusFilter = preferences.reviewStatus;
+  const setLangFilter = (value: string) => updatePreferences({ reviewLanguage: value });
+  const setStatusFilter = (value: string) => updatePreferences({ reviewStatus: value });
   const [limit, setLimit] = useState<string>('20');
   const [dueOnly, setDueOnly] = useState(true);
   const [showHow, setShowHow] = useState(false);
@@ -87,32 +91,40 @@ export default function ReviewView({ autoStartKey, onReviewingChange }: ReviewVi
 
   const vocabList = useMemo(() => Object.values(vocabulary), [vocabulary]);
 
+  // The vocabulary the setup screen is describing — everything on this page
+  // (Deck Stats, the available count) follows the Language filter.
+  const scopedVocab = useMemo(
+    () => (langFilter === 'all' ? vocabList : vocabList.filter(v => v.language === langFilter)),
+    [vocabList, langFilter],
+  );
+
   // Ignored words never enter the review flow (and never count as due) —
   // they're ignored for a reason and the status filter has no Ignore option.
   // Parent/lemma entries are excluded from the deck and Due Now when "hide
   // parent words" is on — the lemma's forms are reviewed instead.
   const dueNowCount = useMemo(() => {
     const parents = settings.hideParentWords ? parentWordKeys(vocabulary) : null;
-    return vocabList.filter(w =>
+    return scopedVocab.filter(w =>
       w.status !== 'ignore' &&
       isDue(w) &&
       (!parents || !parents.has(`${w.word.toLowerCase()}_${w.language}`)),
     ).length;
-  }, [vocabList, settings.hideParentWords, vocabulary]);
+  }, [scopedVocab, settings.hideParentWords, vocabulary]);
 
-  const startReview = () => {
+  // Everything the current settings would put in a deck, before the card limit.
+  const matchingCards = useMemo(() => {
     const parents = settings.hideParentWords ? parentWordKeys(vocabulary) : null;
-    let filtered = vocabList.filter(item => {
+    return scopedVocab.filter(item => {
       if (item.status === 'ignore') return false;
       if (dueOnly && !isDue(item)) return false;
       if (parents?.has(`${item.word.toLowerCase()}_${item.language}`)) return false;
-      const matchesLang = langFilter === 'all' || item.language === langFilter;
-      const matchesStatus = statusFilter === 'all' || item.status === statusFilter;
-      return matchesLang && matchesStatus;
+      return statusFilter === 'all' || item.status === statusFilter;
     });
+  }, [scopedVocab, settings.hideParentWords, vocabulary, dueOnly, statusFilter]);
 
+  const startReview = () => {
     // Shuffle and limit
-    filtered = filtered.sort(() => Math.random() - 0.5).slice(0, parseInt(limit));
+    const filtered = [...matchingCards].sort(() => Math.random() - 0.5).slice(0, parseInt(limit));
 
     if (filtered.length === 0) {
       if (dueOnly && dueNowCount === 0) {
@@ -127,6 +139,9 @@ export default function ReviewView({ autoStartKey, onReviewingChange }: ReviewVi
     setRemainingIndices(filtered.map((_, i) => i));
     setIsFlipped(false);
     setSessionStats({ correct: 0, incorrect: 0, leveledUp: 0 });
+    // A previous session may have been left mid-drag; a fresh deck must not
+    // start on the old translate/rotate.
+    resetDrag();
     setIsReviewing(true);
   };
 
@@ -178,6 +193,72 @@ export default function ReviewView({ autoStartKey, onReviewingChange }: ReviewVi
     setIsFlipped(false);
   };
 
+  // --- Swipe to grade -----------------------------------------------------
+  // Dragging the card right answers "correct", left answers "incorrect" (same
+  // mapping as the ← / → keys); a press that never really moved still flips.
+  const SWIPE_THRESHOLD = 84;
+  const dragRef = useRef<{ startX: number; startY: number; dragging: boolean } | null>(null);
+  const swipedRef = useRef(false);
+  const [dragX, setDragX] = useState(0);
+  const [isDragging, setIsDragging] = useState(false);
+
+  const resetDrag = () => {
+    dragRef.current = null;
+    setIsDragging(false);
+    setDragX(0);
+  };
+
+  // The single way out of a session (the X button, Escape, and the completion
+  // screen all call this): the flip and any in-flight drag/translate are
+  // dropped together, so nothing the gesture left behind can surface later.
+  const stopReview = () => {
+    resetDrag();
+    swipedRef.current = false;
+    setIsFlipped(false);
+    setIsReviewing(false);
+  };
+
+  const handleCardPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    dragRef.current = { startX: e.clientX, startY: e.clientY, dragging: false };
+  };
+
+  const handleCardPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    const dx = e.clientX - drag.startX;
+    const dy = e.clientY - drag.startY;
+    if (!drag.dragging) {
+      // Only a predominantly horizontal drag arms the swipe, so the gesture
+      // never fights a scroll or a stray vertical finger movement.
+      if (Math.abs(dx) < 12 || Math.abs(dx) <= Math.abs(dy)) return;
+      drag.dragging = true;
+      setIsDragging(true);
+    }
+    setDragX(dx);
+  };
+
+  const handleCardPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    const dx = drag ? e.clientX - drag.startX : 0;
+    const swiped = !!drag?.dragging && Math.abs(dx) >= SWIPE_THRESHOLD;
+    const correct = dx > 0;
+    resetDrag();
+    if (!swiped) return;
+    // Swallow the click that follows this pointerup, or the card would answer
+    // AND flip.
+    swipedRef.current = true;
+    handleAnswer(correct);
+  };
+
+  const handleCardClick = () => {
+    if (swipedRef.current) {
+      swipedRef.current = false;
+      return;
+    }
+    setIsFlipped(f => !f);
+  };
+
   // Keyboard shortcuts: Space flips the card, ← / → answer incorrect / correct
   useEffect(() => {
     if (!isReviewing || !currentWord) return;
@@ -199,7 +280,7 @@ export default function ReviewView({ autoStartKey, onReviewingChange }: ReviewVi
         handleAnswer(false);
       } else if (e.key === 'Escape') {
         e.preventDefault();
-        setIsReviewing(false);
+        stopReview();
       }
     };
 
@@ -237,7 +318,7 @@ export default function ReviewView({ autoStartKey, onReviewingChange }: ReviewVi
             ? `${sessionStats.leveledUp} word${sessionStats.leveledUp > 1 ? 's' : ''} leveled up this session 🎉`
             : 'No words leveled up this session'}
         </p>
-        <Button onClick={() => setIsReviewing(false)} className="gap-2">
+        <Button onClick={() => stopReview()} className="gap-2">
           <RotateCcw className="h-4 w-4" />
           Back to Setup
         </Button>
@@ -257,7 +338,7 @@ export default function ReviewView({ autoStartKey, onReviewingChange }: ReviewVi
             variant="ghost"
             size="icon"
             className="shrink-0"
-            onClick={() => setIsReviewing(false)}
+            onClick={() => stopReview()}
             aria-label="Exit review session"
           >
             <X className="h-4 w-4" />
@@ -272,15 +353,52 @@ export default function ReviewView({ autoStartKey, onReviewingChange }: ReviewVi
         </div>
 
         <div className="flex min-h-0 flex-1 items-center justify-center py-1 sm:py-4">
-          <AnimatePresence mode="wait">
+          {/* Swipe surface — the drag transform lives on this wrapper so it never
+              fights the flip animation's rotateY on the card inside. */}
+          <div
+            data-slot="review-card-swipe"
+            className="group relative h-full min-h-[260px] max-h-[56vh] w-full max-w-md cursor-pointer touch-none select-none sm:min-h-[320px] md:h-auto md:min-h-0 md:max-h-none md:aspect-[4/3]"
+            style={{
+              transform: dragX !== 0 ? `translateX(${dragX}px) rotate(${dragX * 0.02}deg)` : undefined,
+              transition: isDragging ? 'none' : 'transform 200ms ease-out',
+            }}
+            onPointerDown={handleCardPointerDown}
+            onPointerMove={handleCardPointerMove}
+            onPointerUp={handleCardPointerUp}
+            onPointerCancel={handleCardPointerUp}
+            onClick={handleCardClick}
+          >
+            {/* Swipe affordance — icon only (the words stay on the bottom
+                buttons). It sits in the bottom corner the drag REVEALS, well
+                away from the vocabulary in the middle of the card. */}
+            <div
+              data-slot="swipe-correct"
+              aria-hidden="true"
+              className={cn(
+                'pointer-events-none absolute inset-0 z-10 flex items-end justify-start rounded-3xl bg-green-500/10 p-4 text-green-600 transition-opacity duration-150 sm:p-5',
+                dragX > 24 ? 'opacity-100' : 'opacity-0',
+              )}
+            >
+              <CheckCircle2 className="h-8 w-8" />
+            </div>
+            <div
+              data-slot="swipe-incorrect"
+              aria-hidden="true"
+              className={cn(
+                'pointer-events-none absolute inset-0 z-10 flex items-end justify-end rounded-3xl bg-red-500/10 p-4 text-red-500 transition-opacity duration-150 sm:p-5',
+                dragX < -24 ? 'opacity-100' : 'opacity-0',
+              )}
+            >
+              <XCircle className="h-8 w-8" />
+            </div>
+            <AnimatePresence mode="wait">
             <motion.div
               key={currentWord.id + (isFlipped ? '-back' : '-front')}
               initial={{ rotateY: isFlipped ? -90 : 90, opacity: 0 }}
               animate={{ rotateY: 0, opacity: 1 }}
               exit={{ rotateY: isFlipped ? 90 : -90, opacity: 0 }}
               transition={{ duration: 0.2 }}
-              className="group relative h-full min-h-[260px] max-h-[56vh] w-full max-w-md cursor-pointer sm:min-h-[320px] md:h-auto md:min-h-0 md:max-h-none md:aspect-[4/3]"
-              onClick={() => setIsFlipped(!isFlipped)}
+              className="h-full w-full"
             >
               <Card className={cn(
                 "w-full h-full flex flex-col items-center justify-center text-center p-5 sm:p-8 border-2 transition-colors rounded-3xl",
@@ -322,13 +440,15 @@ export default function ReviewView({ autoStartKey, onReviewingChange }: ReviewVi
                   )}
                 </div>
 
-                <div className="absolute bottom-6 text-xs text-muted-foreground flex items-center gap-2">
+                <div className="absolute bottom-6 flex items-center gap-2 text-xs text-muted-foreground">
                   <RotateCcw className="h-3 w-3" />
-                  Click or press Space to flip
+                  <span className="desktop-only-hint">Click or press Space to flip</span>
+                  <span className="touch-only-hint">Tap to flip · swipe to grade</span>
                 </div>
               </Card>
             </motion.div>
-          </AnimatePresence>
+            </AnimatePresence>
+          </div>
         </div>
 
         <div className="hidden items-center justify-center gap-2 text-xs text-muted-foreground sm:flex">
@@ -485,6 +605,12 @@ export default function ReviewView({ autoStartKey, onReviewingChange }: ReviewVi
                     <SelectItem value="1000">All available</SelectItem>
                   </SelectContent>
                 </Select>
+                {/* How many cards the current language/status/due filters would
+                    actually deal — same list startReview draws from. */}
+                <p className="text-xs text-muted-foreground">
+                  {matchingCards.length} card{matchingCards.length === 1 ? '' : 's'} available
+                  {langFilter === 'all' ? '' : ` in ${languages.find(l => l.id === langFilter)?.name ?? langFilter}`}
+                </p>
               </div>
             </div>
             <div className="divide-y divide-border/60 overflow-hidden rounded-xl border border-border/70 bg-muted/20">
@@ -542,7 +668,7 @@ export default function ReviewView({ autoStartKey, onReviewingChange }: ReviewVi
                   <BookOpen className="h-4 w-4" />
                   Total Vocabulary
                 </span>
-                <span className="font-semibold text-lg">{vocabList.length}</span>
+                <span className="font-semibold text-lg">{scopedVocab.length}</span>
               </div>
               <div className="flex items-center justify-between py-3">
                 <span className="flex items-center gap-2 text-sm text-muted-foreground">
@@ -550,7 +676,7 @@ export default function ReviewView({ autoStartKey, onReviewingChange }: ReviewVi
                   Learning
                 </span>
                 <span className="font-semibold text-lg text-amber-400">
-                  {vocabList.filter(v => v.status.startsWith('learning')).length}
+                  {scopedVocab.filter(v => v.status.startsWith('learning')).length}
                 </span>
               </div>
               <div className="flex items-center justify-between py-3">
@@ -559,7 +685,7 @@ export default function ReviewView({ autoStartKey, onReviewingChange }: ReviewVi
                   Known
                 </span>
                 <span className="font-semibold text-lg text-green-500">
-                  {vocabList.filter(v => v.status === 'known').length}
+                  {scopedVocab.filter(v => v.status === 'known').length}
                 </span>
               </div>
             </div>

@@ -155,8 +155,22 @@ async function expectStatusArcInsideViewport(page: Page) {
   return menu;
 }
 
+/**
+ * Navigate through the app's own navigation (desktop sidebar or mobile dock).
+ * Scoped deliberately: Home's dashboard header also renders "Library (n)" and
+ * "Review (n)" action buttons, so a document-wide name match is ambiguous.
+ */
+async function clickNav(page: Page, name: RegExp) {
+  const sidebarButton = page.locator('aside').getByRole('button', { name });
+  if (await sidebarButton.isVisible()) {
+    await sidebarButton.click();
+    return;
+  }
+  await page.locator('nav.app-bottom-bar').getByRole('button', { name }).click();
+}
+
 async function openReader(page: Page, title = 'Phone Reader Test') {
-  await page.getByRole('button', { name: /^Library/ }).click();
+  await clickNav(page, /^Library/);
   const card = page.locator('[data-slot="card"]').filter({ hasText: title });
   await card.getByRole('button', { name: /Start Reading|Continue/ }).click();
   await expect(page.getByRole('heading', { name: title })).toBeVisible();
@@ -295,7 +309,7 @@ test('phone pages and reader fit without horizontal document overflow', async ({
   await page.goto('/');
 
   for (const destination of ['Library', 'Vocabulary', 'Review'] as const) {
-    await page.getByRole('button', { name: new RegExp(`^${destination}`) }).click();
+    await clickNav(page, new RegExp(`^${destination}`));
     await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth))
       .toBeLessThanOrEqual(1);
   }
@@ -315,7 +329,7 @@ test('phone pages and reader fit without horizontal document overflow', async ({
 
 test('active review owns the viewport without app chrome overlap', async ({ page, viewport }) => {
   await page.goto('/');
-  await page.getByRole('button', { name: /^Review/ }).click();
+  await clickNav(page, /^Review/);
   await page.getByRole('button', { name: 'Start Review Session' }).click();
 
   const session = page.locator('[data-slot="review-session"]');
@@ -369,7 +383,7 @@ test('Review due badge stays inside its navigation target', async ({ page, viewp
   }
 });
 
-test('mobile navigation is a floating rounded glass dock', async ({ page, viewport }) => {
+test('mobile navigation is a floating flat brick dock', async ({ page, viewport }) => {
   test.skip(!viewport || viewport.width >= 768, 'phone-only navigation contract');
   await page.goto('/');
 
@@ -384,6 +398,8 @@ test('mobile navigation is a floating rounded glass dock', async ({ page, viewpo
       bottomGap: window.innerHeight - rect.bottom,
       radius: Number.parseFloat(style.borderRadius),
       backdropFilter: style.backdropFilter || style.getPropertyValue('-webkit-backdrop-filter'),
+      backgroundImage: style.backgroundImage,
+      boxShadow: style.boxShadow,
     };
   });
   const activeStyle = await activeTab.evaluate((element) => {
@@ -400,7 +416,10 @@ test('mobile navigation is a floating rounded glass dock', async ({ page, viewpo
   expect(navStyle.rightGap).toBeGreaterThanOrEqual(8);
   expect(navStyle.bottomGap).toBeGreaterThanOrEqual(8);
   expect(navStyle.radius).toBeGreaterThanOrEqual(28);
-  expect(navStyle.backdropFilter).toContain('blur');
+  // Flat brick chrome: a solid surface with warm elevation, no glass.
+  expect(navStyle.backdropFilter).toBe('none');
+  expect(navStyle.backgroundImage).toBe('none');
+  expect(navStyle.boxShadow).not.toBe('none');
   expect(activeStyle.height).toBeGreaterThanOrEqual(58);
   expect(activeStyle.radius).toBeGreaterThanOrEqual(22);
   expect(activeStyle.translate).not.toBe('none');
@@ -409,7 +428,7 @@ test('mobile navigation is a floating rounded glass dock', async ({ page, viewpo
 test('mobile Select popup is viewport-safe and not pill-shaped', async ({ page, viewport }) => {
   test.skip(!viewport || viewport.width >= 768, 'phone-only select contract');
   await page.goto('/');
-  await page.getByRole('button', { name: /^Library/ }).click();
+  await clickNav(page, /^Library/);
 
   const trigger = page.locator('[data-slot="select-trigger"]').filter({ hasText: 'All languages' });
   await trigger.click();
