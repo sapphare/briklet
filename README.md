@@ -45,3 +45,7 @@ Release archives and installers are published as GitHub Release assets rather th
 - **Collaboration and repository hygiene:** see [`CONTRIBUTING.md`](CONTRIBUTING.md) before staging or sharing changes.
 - **Brand source files:** `assets/brand/`. Maintainer utilities live in `tools/`.
 - Every change is logged in `agent-instructions/HANDOFF.md` (see the guidelines there and in `agent-instructions/GUIDELINES.md`).
+
+## License
+
+Briklet is available under the [MIT License](LICENSE).
