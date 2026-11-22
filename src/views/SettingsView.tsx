@@ -3,6 +3,7 @@ import { useApp } from '../context/AppContext';
 import { useToast } from '../App';
 import { AppState, LanguageConfig, WordAnnotation } from '../types';
 import { downloadBackup } from '../lib/backup';
+import { checkBackupFileSize, parseBackupFile } from '../lib/restore';
 import { changeDataFolder, chooseDataFolder, getStorageInfo, getSyncStatus, revealInFinder, StorageInfo, SyncStatus } from '../lib/storage';
 import { deriveLanguageId } from '../lib/languages';
 import PageHeader from '../components/PageHeader';
@@ -76,9 +77,16 @@ export default function SettingsView() {
     // keeps whatever the user has on screen (an unknown language is coerced
     // back to 'all' by the views).
     preferences,
+    readingProgress,
+    notebooks,
+    notes,
+    studySets,
     importState,
     resetData,
-    flushNow
+    flushNow,
+    persistenceError,
+    recoveryNotice,
+    lastSavedAt,
   } = useApp();
   const { theme, setTheme } = useTheme();
   const { addToast } = useToast();
@@ -210,53 +218,76 @@ export default function SettingsView() {
     setLangToEdit(null);
   };
 
-  const exportData = () => {
-    downloadBackup({ texts, vocabulary, languages, settings });
-    addToast('Backup downloaded!');
-  };
+  const currentBackupSource = () => ({
+    texts, vocabulary, languages, settings,
+    readingProgress, notebooks, notes, studySets,
+  });
 
-  const isValidState = (data: unknown): data is AppState => {
-    if (!data || typeof data !== 'object') return false;
-    const d = data as Record<string, unknown>;
-    return (
-      Array.isArray(d.texts) &&
-      typeof d.vocabulary === 'object' && d.vocabulary !== null &&
-      Array.isArray(d.languages) &&
-      typeof d.settings === 'object' && d.settings !== null
-    );
+  const exportData = async () => {
+    const result = await downloadBackup(currentBackupSource());
+    if (result.status === 'written') addToast('Backup saved', 'success');
+    else if (result.status === 'cancelled') addToast(result.message ?? 'Backup cancelled', 'info');
+    else addToast(result.message ?? 'Could not create the backup', 'error');
   };
 
   const importData = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    // Reset so re-selecting the same file triggers onChange again (e.g. retry)
+    e.target.value = '';
     if (!file) return;
 
+    const size = checkBackupFileSize(file.size);
+    if (!size.ok) {
+      addToast(`That backup is ${formatBytes(size.size)} — larger than the ${formatBytes(size.max)} limit.`, 'error');
+      return;
+    }
+
     const reader = new FileReader();
+    reader.onerror = () => addToast('Could not read that file. Nothing was changed.', 'error');
     reader.onload = (event) => {
-      try {
-        const data = JSON.parse(event.target?.result as string);
-        if (!isValidState(data)) {
-          addToast('Invalid backup file format', 'error');
+      const parsed = parseBackupFile(
+        String(event.target?.result ?? ''),
+        preferences,
+        { notebooks, notes, studySets },
+      );
+      if (!parsed.ok) {
+        const message = parsed.reason === 'malformed'
+          ? 'That file is not valid JSON. Nothing was changed.'
+          : parsed.reason === 'future'
+            ? `This backup was made by a newer Briklet (schema v${parsed.version}). Update Briklet to open it — nothing was changed.`
+            : 'That file is not a valid Briklet backup. Nothing was changed.';
+        addToast(message, 'error');
+        return;
+      }
+
+      const c = parsed.counts;
+      const kept = parsed.preservedCollections.length > 0
+        ? `\n\nThis older backup has no ${parsed.preservedCollections.join(' / ')} section, so this device's existing data there is kept.`
+        : '';
+      const droppedTotal = parsed.dropped.notes + parsed.dropped.studySetLinks;
+      const dropped = droppedTotal > 0
+        ? `\n\n${droppedTotal} broken relationship${droppedTotal === 1 ? '' : 's'} (notes/study-set links pointing at missing items) will be dropped.`
+        : '';
+      const confirmed = window.confirm(
+        'Replace this library?\n\n' +
+        `This device now: ${texts.length} texts, ${Object.keys(vocabulary).length} words, ${Object.keys(notebooks).length} notebooks.\n` +
+        `Backup: ${c.texts} texts, ${c.words} words, ${c.languages} languages, ${c.notebooks} notebooks, ${c.notes} notes, ${c.studySets} study sets, ${c.readingPositions} reading positions.` +
+        kept + dropped +
+        '\n\nA safety snapshot of your current data will be downloaded first.',
+      );
+      if (!confirmed) return;
+
+      void (async () => {
+        const snapshot = await downloadBackup(currentBackupSource());
+        if (snapshot.status !== 'written') {
+          addToast('Restore cancelled — could not save a safety snapshot of your current data.', 'error');
           return;
         }
-        // Pick only the known AppState fields (backups also carry version/exportedAt).
-        // readingProgress is deliberately NOT restored — saved positions would be
-        // stale/wrong against restored content; it resets to {} via importState.
-        importState({
-          texts: data.texts,
-          vocabulary: data.vocabulary,
-          languages: data.languages,
-          settings: data.settings,
-          readingProgress: {},
-          preferences,
-        });
-        addToast('Backup imported successfully!');
-      } catch {
-        addToast('Failed to import data. Invalid file format.', 'error');
-      }
+        importState(parsed.state);
+        addToast('Backup restored.', 'success');
+      })();
     };
     reader.readAsText(file);
-    // Reset so re-selecting the same file triggers onChange again (e.g. retry after failure)
-    e.target.value = '';
   };
 
   const handleClearAllData = () => {
@@ -625,6 +656,34 @@ export default function SettingsView() {
               </div>
             </div>
           </div>
+
+          {persistenceError && (
+            <div className="mt-3 rounded-xl border border-destructive/30 bg-destructive/5 px-4 py-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+              <p className="text-xs text-destructive" role="alert">
+                Not saved — {persistenceError}
+              </p>
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-9 shrink-0"
+                onClick={() => { void flushNow(); }}
+              >
+                Retry save
+              </Button>
+            </div>
+          )}
+
+          {recoveryNotice && (
+            <div className="mt-3 rounded-xl border border-amber-500/30 bg-amber-500/5 px-4 py-3">
+              <p className="text-xs text-amber-700 dark:text-amber-300" role="status">{recoveryNotice}</p>
+            </div>
+          )}
+
+          {!persistenceError && lastSavedAt !== null && (
+            <p className="mt-3 text-xs text-muted-foreground">
+              All changes saved locally · {new Date(lastSavedAt).toLocaleTimeString()}
+            </p>
+          )}
 
           {/* How syncing works — short explainer for the folder-based model */}
           {storageInfo?.kind === 'desktop' && (

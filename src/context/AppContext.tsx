@@ -1,9 +1,21 @@
 import React, { createContext, useContext, useEffect, useRef, useState, useCallback } from 'react';
 import { v4 as uuidv4 } from 'uuid';
-import { AppState, TextContent, WordAnnotation, LanguageConfig, AppSettings, BookChapter, ViewPreferences } from '../types';
+import { AppState, TextContent, WordAnnotation, LanguageConfig, AppSettings, BookChapter, ViewPreferences, Notebook, Note, StudySet } from '../types';
 import { defaultViewPreferences, normalizeViewPreferences } from '../lib/preferences';
 import { chunkChapters, chunkPlainText, MAX_CHAPTER_CHARS } from '../lib/books';
-import { loadState, saveState } from '../lib/storage';
+import { loadStateWithRecovery, saveState } from '../lib/storage';
+import {
+  addNotebook as addNotebookRecord,
+  updateNotebook as updateNotebookRecord,
+  deleteNotebook as deleteNotebookRecord,
+  addNote as addNoteRecord,
+  updateNote as updateNoteRecord,
+  deleteNote as deleteNoteRecord,
+  addStudySet as addStudySetRecord,
+  updateStudySet as updateStudySetRecord,
+  deleteStudySet as deleteStudySetRecord,
+  normalizeCollections,
+} from '../lib/notebooks';
 import { CURRENT_SCHEMA_VERSION, migrateState } from '../lib/migrations';
 import { applySaveWord, applyDeleteWord } from '../lib/vocab';
 import { applyUpdateLanguage, deriveLanguageId, LanguageChanges } from '../lib/languages';
@@ -23,9 +35,26 @@ interface AppContextType extends AppState {
   addLanguage: (name: string, dictionaryUrlTemplate?: string, code?: string) => void;
   updateLanguage: (id: string, changes: LanguageChanges) => void;
   deleteLanguage: (id: string) => void;
+  /** Replace the library (already validated/migrated by src/lib/restore.ts). */
   importState: (state: AppState) => void;
   resetData: () => void;
-  flushNow: () => Promise<void>;
+  /** Awaited save of the current state; false means it is NOT durable. */
+  flushNow: () => Promise<boolean>;
+  /** Last confirmed durable write in this session. */
+  lastSavedAt: number | null;
+  /** Actionable message when the last save failed (null when healthy). */
+  persistenceError: string | null;
+  /** Set when the app started from the recovery slot instead of the primary store. */
+  recoveryNotice: string | null;
+  addNotebook: (name: string, description?: string) => void;
+  updateNotebook: (id: string, patch: { name?: string; description?: string }) => void;
+  deleteNotebook: (id: string) => void;
+  addNote: (notebookId: string, title: string, content: string) => void;
+  updateNote: (id: string, patch: Partial<Pick<Note, 'title' | 'content' | 'notebookId'>>) => void;
+  deleteNote: (id: string) => void;
+  addStudySet: (name: string, noteIds?: string[]) => void;
+  updateStudySet: (id: string, patch: { name?: string; notes?: string[] }) => void;
+  deleteStudySet: (id: string) => void;
 }
 
 const defaultLanguages: LanguageConfig[] = [
@@ -34,7 +63,7 @@ const defaultLanguages: LanguageConfig[] = [
   { id: 'fr', name: 'French', dictionaryUrlTemplate: 'https://www.wordreference.com/enfr/{word}' },
   { id: 'de', name: 'German', dictionaryUrlTemplate: 'https://www.dict.cc/?s={word}' },
   { id: 'ru', name: 'Russian', dictionaryUrlTemplate: 'https://en.openrussian.org/ru/{word}' },
-  { id: 'fa', name: 'Persian', dictionaryUrlTemplate: 'https://abadis.ir/fa-to-en/?word={word}' },
+  { id: 'fa', name: 'Persian', dictionaryUrlTemplate: 'https://abadis.ir/fatoen/{word}/' },
   { id: 'ar', name: 'Arabic', dictionaryUrlTemplate: 'https://www.almaany.com/en/dict/ar-en/{word}/' },
   { id: 'it', name: 'Italian', dictionaryUrlTemplate: 'https://www.wordreference.com/enit/{word}' },
 ];
@@ -76,6 +105,9 @@ const createDefaultState = (): AppState => ({
   settings: defaultSettings,
   preferences: defaultViewPreferences,
   readingProgress: {},
+  notebooks: {},
+  notes: {},
+  studySets: {},
 });
 
 /**
@@ -116,6 +148,10 @@ const normalizeState = (raw: AppState): AppState => {
     // Merge so older saved states (missing newer settings) still get defaults
     // instead of silently falling back to falsy/undefined.
     settings: { ...defaultSettings, ...raw.settings },
+    // Notebook data is repaired on EVERY load path (IndexedDB, desktop JSON,
+    // recovery slot): orphan notes and dangling study-set references are
+    // dropped here so no consumer ever sees an inconsistent relationship.
+    ...normalizeCollections(raw),
     preferences: normalizeViewPreferences(raw.preferences),
   };
 };
@@ -143,27 +179,50 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Persistence is gated on hydration so the boot snapshot (or IDB data)
   // can't be clobbered by a premature write of the default state.
   const [hydrated, setHydrated] = useState(false);
+  const [persistenceError, setPersistenceError] = useState<string | null>(null);
+  const [recoveryNotice, setRecoveryNotice] = useState<string | null>(null);
+  const [lastSavedAt, setLastSavedAt] = useState<number | null>(null);
   const mirrorDisabledRef = useRef(false);
   const persistTimerRef = useRef<number | null>(null);
 
-  // Hydrate: IndexedDB wins when present; otherwise migrate the boot snapshot
-  // (legacy localStorage or defaults) up into IndexedDB.
+  // Hydrate: the primary store (IndexedDB / desktop JSON) wins when readable;
+  // a corrupt primary falls back to the single recovery slot and SAYS SO.
+  // Only a truly empty store is treated as a first run.
   useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
-        const stored = await loadState<unknown>();
+        const result = await loadStateWithRecovery<unknown>();
         if (cancelled) return;
-        const migrated = stored ? migrateState(stored) : null;
-        if (migrated) {
-          setState(normalizeState(migrated));
-        } else if (!stored) {
-          // First run under IndexedDB: persist whatever we booted with.
-          await saveState(stateRef.current);
+        if (result.status === 'ok' || result.status === 'recovered') {
+          const migrated = migrateState(result.state);
+          if (migrated) {
+            setState(normalizeState(migrated));
+            if (result.status === 'recovered') {
+              setRecoveryNotice(
+                'Your saved library could not be read, so the last confirmed copy was restored. ' +
+                (result.savedAt ? `Recovered from ${new Date(result.savedAt).toLocaleString()}. ` : '') +
+                'Check your library before adding new data.',
+              );
+            }
+          } else {
+            setPersistenceError(
+              'Saved data could not be migrated. Nothing was overwritten; restore a backup from Settings → Data & Storage.',
+            );
+          }
+        } else if (result.status === 'empty') {
+          // First run: persist whatever we booted with (mirror or defaults).
+          const saved = await saveState(stateRef.current);
+          if (saved.ok) setLastSavedAt(Date.now());
+          else setPersistenceError(saved.message ?? null);
+        } else {
+          setPersistenceError(
+            `${result.message} Your existing stored data was left untouched — restore a backup from Settings → Data & Storage before relying on this session.`,
+          );
         }
       } catch (e) {
-        // IDB unavailable (private mode etc.) — localStorage mirror remains the store.
-        console.error('IndexedDB unavailable, using localStorage', e);
+        console.error('Failed to load saved state', e);
+        setPersistenceError('Could not read local storage. Your data stays in this session; avoid closing the app.');
       } finally {
         if (!cancelled) setHydrated(true);
       }
@@ -186,8 +245,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       persistTimerRef.current = null;
     }
     const latest = stateRef.current;
-    saveState(latest).catch(() => {
-      // IDB write failed — fall back to the mirror so nothing is lost.
+    void saveState(latest).then(result => {
+      if (result.ok) {
+        setLastSavedAt(Date.now());
+        setPersistenceError(null);
+        return;
+      }
+      // A failed write is NEVER reported as saved. Keep the synchronous mirror
+      // as a last resort for the next boot.
+      setPersistenceError(result.message ?? 'Could not save your data.');
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(latest));
       } catch (e) {
@@ -206,22 +272,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Immediate, awaited write of the latest state. Used before switching the
   // desktop data folder so the copy Python makes is guaranteed current
   // (normal persistence is debounced by up to 500 ms).
-  const flushNow = useCallback(async () => {
+  const flushNow = useCallback(async (): Promise<boolean> => {
     if (persistTimerRef.current !== null) {
       window.clearTimeout(persistTimerRef.current);
       persistTimerRef.current = null;
     }
     const latest = stateRef.current;
-    try {
-      await saveState(latest);
-    } catch (e) {
-      console.error('Failed to persist state', e);
+    const result = await saveState(latest);
+    if (result.ok) {
+      setLastSavedAt(Date.now());
+      setPersistenceError(null);
+    } else {
+      setPersistenceError(result.message ?? 'Could not save your data.');
     }
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(latest));
     } catch {
       mirrorDisabledRef.current = true;
     }
+    return result.ok;
   }, []);
 
   // Schedule a write after the current burst of changes settles (500ms — short
@@ -371,18 +440,96 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }));
   };
 
-  const importState = (state: AppState) => {
-    setState(normalizeState({
+  /**
+   * Replace the whole library with an already validated/migrated backup.
+   * `undefined` collections (a caller that did not supply them) keep the
+   * device's current ones; an explicitly empty collection clears them. The
+   * missing-vs-empty decision itself is made in `src/lib/restore.ts` and shown
+   * to the user before this is called.
+   */
+  const importState = (incoming: AppState) => {
+    setState(prev => normalizeState({
       ...createDefaultState(),
-      ...state,
-      // Merge so older/partial backups don't leave required settings fields undefined
-      settings: { ...defaultSettings, ...state.settings },
-      preferences: normalizeViewPreferences(state.preferences),
+      ...incoming,
+      // Merge so older/partial backups don't leave required settings undefined
+      settings: { ...defaultSettings, ...incoming.settings },
+      preferences: normalizeViewPreferences(incoming.preferences),
+      notebooks: incoming.notebooks ?? prev.notebooks,
+      notes: incoming.notes ?? prev.notes,
+      studySets: incoming.studySets ?? prev.studySets,
     }));
+  };
+
+  const addNotebook = (name: string, description?: string) => {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    const now = Date.now();
+    const notebook: Notebook = {
+      id: uuidv4(),
+      name: trimmed,
+      description: description?.trim() || undefined,
+      createdAt: now,
+      updatedAt: now,
+    };
+    setState(prev => ({ ...prev, ...addNotebookRecord(prev, notebook) }));
+  };
+
+  const updateNotebook = (id: string, patch: { name?: string; description?: string }) => {
+    setState(prev => ({ ...prev, ...updateNotebookRecord(prev, id, patch) }));
+  };
+
+  /** Cascade is documented in src/lib/notebooks.ts: notes go, study sets stay. */
+  const deleteNotebook = (id: string) => {
+    setState(prev => ({ ...prev, ...deleteNotebookRecord(prev, id) }));
+  };
+
+  const addNote = (notebookId: string, title: string, content: string) => {
+    const now = Date.now();
+    const note: Note = {
+      id: uuidv4(),
+      notebookId,
+      title: title.trim() || 'Untitled note',
+      content,
+      createdAt: now,
+      updatedAt: now,
+    };
+    setState(prev => ({ ...prev, ...addNoteRecord(prev, note) }));
+  };
+
+  const updateNote = (id: string, patch: Partial<Pick<Note, 'title' | 'content' | 'notebookId'>>) => {
+    setState(prev => ({ ...prev, ...updateNoteRecord(prev, id, patch) }));
+  };
+
+  const deleteNote = (id: string) => {
+    setState(prev => ({ ...prev, ...deleteNoteRecord(prev, id) }));
+  };
+
+  const addStudySet = (name: string, noteIds?: string[]) => {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    const now = Date.now();
+    const set: StudySet = {
+      id: uuidv4(),
+      name: trimmed,
+      notes: noteIds ?? [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    setState(prev => ({ ...prev, ...addStudySetRecord(prev, set) }));
+  };
+
+  const updateStudySet = (id: string, patch: { name?: string; notes?: string[] }) => {
+    setState(prev => ({ ...prev, ...updateStudySetRecord(prev, id, patch) }));
+  };
+
+  const deleteStudySet = (id: string) => {
+    setState(prev => ({ ...prev, ...deleteStudySetRecord(prev, id) }));
   };
 
   const resetData = () => {
     setState(createDefaultState());
+    setRecoveryNotice(null);
+    setPersistenceError(null);
   };
 
   return (
@@ -402,6 +549,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       importState,
       resetData,
       flushNow,
+      lastSavedAt,
+      persistenceError,
+      recoveryNotice,
+      addNotebook,
+      updateNotebook,
+      deleteNotebook,
+      addNote,
+      updateNote,
+      deleteNote,
+      addStudySet,
+      updateStudySet,
+      deleteStudySet,
     }}>
       {children}
     </AppContext.Provider>

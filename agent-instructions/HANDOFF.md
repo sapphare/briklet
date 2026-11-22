@@ -32,6 +32,8 @@
 
 ## 0. Change Log
 
+- **2026-11-22:** Published a review snapshot of backup, restore, durable storage and statistics cards. TypeScript, the web build and the Node test suite passed on the staged source.
+
 ### 03.10 / Oct 3, 2026 — Unblocked the staged reader/vocabulary work (typecheck), full-width Vocabulary toggles, and Cyrillic heading font
 
 **Two pre-existing typecheck errors fixed (the branch did not typecheck before this).** `src/components/WordAnnotationDialog.tsx` already received a `texts` prop from both reader call sites but never destructured it, so its own body referenced an undeclared `texts` (which also left a callback parameter implicitly `any`) — `texts,` is now destructured from the props. In `src/views/ReadingView.tsx`, the copy-mode rect collection narrowed `firstRect`/`lastRect` to `never` because they were assigned inside a `forEach` callback: the spans are now collected into a `const rects: DOMRect[]` and the first/last are read after the loop. `npx tsc --noEmit`-equivalent (`npx tsc --noEmit`) is now clean. No behaviour changed — this only made the already-staged copy-mode + parent-word features compile.

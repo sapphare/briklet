@@ -19,7 +19,7 @@ let dbPromise: Promise<IDBDatabase> | null = null;
 
 const openDb = (): Promise<IDBDatabase> => {
   if (dbPromise) return dbPromise;
-  dbPromise = new Promise((resolve, reject) => {
+  const attempt = new Promise<IDBDatabase>((resolve, reject) => {
     if (typeof indexedDB === 'undefined') {
       reject(new Error('IndexedDB is not available'));
       return;
@@ -33,6 +33,13 @@ const openDb = (): Promise<IDBDatabase> => {
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error ?? new Error('Failed to open IndexedDB'));
   });
+  // A failed open must not be cached forever (a transient failure — e.g. the
+  // browser was reconnecting to its storage — would otherwise disable
+  // persistence for the rest of the session).
+  dbPromise = attempt.catch(error => {
+    dbPromise = null;
+    throw error;
+  });
   return dbPromise;
 };
 
@@ -45,12 +52,15 @@ const withStore = <T>(
       new Promise<T>((resolve, reject) => {
         const tx = db.transaction(STORE, mode);
         const req = fn(tx.objectStore(STORE));
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error ?? new Error('IndexedDB request failed'));
+        // Resolve only when the transaction COMMITS: a write is not durable
+        // when the request merely succeeded (the transaction can still abort).
+        tx.oncomplete = () => resolve(req.result);
+        tx.onerror = () => reject(tx.error ?? req.error ?? new Error('IndexedDB transaction failed'));
+        tx.onabort = () => reject(tx.error ?? req.error ?? new Error('IndexedDB transaction aborted'));
       }),
   );
 
-/** Load the stored state, or null when empty/unavailable. */
+/** Load the stored state, or null when empty. Rejects when storage fails. */
 export const loadState = <T>(): Promise<T | null> =>
   withStore<T | undefined>('readonly', store => store.get(KEY)).then(v => v ?? null);
 

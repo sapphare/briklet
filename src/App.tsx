@@ -18,7 +18,7 @@ import {
 import { Button } from './components/ui/button';
 import { ScrollArea } from './components/ui/scroll-area';
 import { cn } from './lib/utils';
-import { downloadBackup, getLastBackupTime } from './lib/backup';
+import { canAttemptAutoBackup, downloadBackup, getLastBackupTime } from './lib/backup';
 import { isDesktop } from './lib/storage';
 import { isDue } from './lib/srs';
 import { parentWordKeys } from './lib/vocab';
@@ -324,7 +324,10 @@ function AppContent() {
   const [libraryAction, setLibraryAction] = useState<'add' | 'import' | null>(null);
   const contentViewportRef = useRef<HTMLDivElement>(null);
   const { theme, setTheme } = useTheme();
-  const { texts, vocabulary, languages, settings, updateSettings } = useApp();
+  const {
+    texts, vocabulary, languages, settings, updateSettings,
+    readingProgress, notebooks, notes, studySets,
+  } = useApp();
   const { addToast } = useToast();
   const dueCount = useDueCount();
 
@@ -491,13 +494,14 @@ function AppContent() {
 
   // Auto-backup: silently save a JSON snapshot at most once per day,
   // debounced 8s after the last change so it never interrupts you.
-  // Desktop (macOS): skipped — the data folder itself is the backup and
-  // browser-style downloads don't work inside the WKWebView shell.
+  // Skipped on desktop (the data folder itself is the backup) and on native
+  // shells, where a blob download is not a real file. The toast is driven by
+  // the actual result — never shown unless the platform reported success.
   // readingProgress is deliberately NOT in the deps: it changes on every
   // scroll save and would keep resetting the 8s timer; the captured value may
-  // be slightly stale, which is harmless — import never restores positions.
+  // be slightly stale, which is harmless.
   useEffect(() => {
-    if (isDesktop()) return;
+    if (!canAttemptAutoBackup(isDesktop(), Capacitor.isNativePlatform())) return;
     const hasData = texts.length > 0 || Object.keys(vocabulary).length > 0;
     if (!hasData) return;
 
@@ -505,12 +509,20 @@ function AppContent() {
     if (Date.now() - getLastBackupTime() < DAY_MS) return;
 
     const timer = setTimeout(() => {
-      downloadBackup({ texts, vocabulary, languages, settings });
-      addToast('Daily backup saved to your Downloads folder 💾', 'info');
+      void downloadBackup({
+        texts, vocabulary, languages, settings,
+        readingProgress, notebooks, notes, studySets,
+      }).then(result => {
+        if (result.status === 'written') {
+          addToast('Daily backup saved to your Downloads folder 💾', 'info');
+        } else if (result.status === 'error') {
+          addToast(result.message ?? 'Automatic backup failed', 'error');
+        }
+      });
     }, 8000);
 
     return () => clearTimeout(timer);
-  }, [texts, vocabulary, languages, settings, addToast]);
+  }, [texts, vocabulary, languages, settings, notebooks, notes, studySets, addToast]);
 
   const navItems = [
     { id: 'home', label: 'Home', icon: HomeIcon },

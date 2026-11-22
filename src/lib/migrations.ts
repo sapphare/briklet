@@ -25,7 +25,7 @@ import type { AppState } from '../types';
 import { normalizeViewPreferences } from './preferences.ts';
 
 /** The schema version this build writes. Bump when the shape changes. */
-export const CURRENT_SCHEMA_VERSION = 3;
+export const CURRENT_SCHEMA_VERSION = 4;
 
 /** A migration step: transforms a state of version N into version N+1. */
 export type StateMigration = (state: AppState) => AppState;
@@ -50,6 +50,16 @@ const MIGRATIONS: Record<number, StateMigration> = {
   3: state => ({
     ...state,
     preferences: normalizeViewPreferences((state as Partial<AppState>).preferences),
+  }),
+  // v4: notebooks, notes and study sets became part of AppState. Older states
+  // simply have none. The values are repaired (orphan references dropped) by
+  // normalizeState on every load path; this step only guarantees the fields
+  // exist so every consumer can index them safely. Idempotent.
+  4: state => ({
+    ...state,
+    notebooks: (state as Partial<AppState>).notebooks ?? {},
+    notes: (state as Partial<AppState>).notes ?? {},
+    studySets: (state as Partial<AppState>).studySets ?? {},
   }),
 };
 

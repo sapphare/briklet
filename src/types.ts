@@ -128,6 +128,31 @@ export interface AppSettings {
   hideParentWords: boolean;
 }
 
+export interface Notebook {
+  id: string;
+  name: string;
+  description?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface Note {
+  id: string;
+  title: string;
+  content: string;
+  notebookId: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface StudySet {
+  id: string;
+  name: string;
+  notes: string[]; // array of note IDs
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface AppState {
   /** Schema version of this state — see src/lib/migrations.ts. Missing = v1. */
   schemaVersion?: number;
@@ -138,4 +163,7 @@ export interface AppState {
   /** Persisted per-screen list filters (not transient UI state). */
   preferences: ViewPreferences;
   readingProgress: Record<string, ReadingProgress>; // textId → last position
+  notebooks: Record<string, Notebook>;
+  notes: Record<string, Note>;
+  studySets: Record<string, StudySet>;
 }
