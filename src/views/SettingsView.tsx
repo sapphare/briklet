@@ -1,10 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
 import { useApp } from '../context/AppContext';
 import { useToast } from '../App';
-import { AppState, LanguageConfig, WordAnnotation } from '../types';
+import { AppState, LanguageConfig, WordAnnotation, UiLocale } from '../types';
+import { SUPPORTED_UI_LOCALES, isSupportedLocale } from '../i18n';
 import { downloadBackup } from '../lib/backup';
+import { createDefaultGamification, getLocalDateString, getWeekStart, GOAL_TYPES, STREAK_ACTIONS } from '../lib/gamification';
 import { changeDataFolder, chooseDataFolder, getStorageInfo, getSyncStatus, revealInFinder, StorageInfo, SyncStatus } from '../lib/storage';
 import { deriveLanguageId } from '../lib/languages';
+import AiModelPicker from '../components/AiModelPicker';
 import PageHeader from '../components/PageHeader';
 import PageLayout from '../components/PageLayout';
 import { useTheme } from '../components/ThemeProvider';
@@ -44,11 +48,18 @@ import {
   Folder,
   Globe,
   MoreHorizontal,
+  Check,
   Database,
   Cloud,
   ChevronDown,
   CheckCircle2,
   MousePointer2,
+  Flame,
+  Target,
+  Zap,
+  Bell,
+  RotateCcw,
+  Sparkles,
 } from 'lucide-react';
 import { 
   Dialog, 
@@ -61,6 +72,264 @@ import {
   DialogTrigger 
 } from '../components/ui/dialog';
 import { cn } from '../lib/utils';
+import { aiKeyFormatError, deleteAiKey, getAiKey, setAiKey } from '../lib/ai/secureKey';
+import { resolveTranslationTarget } from '../lib/ai/translation';
+import { checkOpenRouterModel, verifyKey } from '../lib/ai/aiClient';
+import { chatText } from '../locales/chat';
+
+/** Endonyms for the shipped UI locales — each option is shown in its own
+    language, so a user who doesn't read the current UI can still find theirs. */
+const LOCALE_LABELS: Record<UiLocale, string> = {
+  en: 'English',
+  ru: 'Русский',
+  es: 'Español',
+  fr: 'Français',
+  de: 'Deutsch',
+  fa: 'فارسی',
+  ar: 'العربية',
+  it: 'Italiano',
+};
+
+/** Gamification controls — enable/disable, which actions keep the streak
+    alive, daily/weekly goal type + target, milestone toasts, and a reset. */
+function GamificationSettingsPanel() {
+  const { gamification, updateGamification } = useApp();
+  const { t } = useTranslation();
+  const [showResetConfirm, setShowResetConfirm] = useState(false);
+  const { settings, goals } = gamification;
+
+  const goalTypeOptions = GOAL_TYPES.map(value => ({
+    value,
+    label: t(`gamification.goals.${{ review_cards: 'reviewCards', reading_minutes: 'readingMinutes', words_learned: 'wordsLearned', xp_earned: 'xpEarned' }[value]}`),
+  }));
+
+  const streakActionLabels: Record<(typeof STREAK_ACTIONS)[number], string> = {
+    review_session: t('settings.gamification.streakActions.reviewSession'),
+    review_card: t('settings.gamification.streakActions.reviewCard'),
+    reading: t('settings.gamification.streakActions.reading'),
+    annotate: t('settings.gamification.streakActions.annotate'),
+    add_word: t('settings.gamification.streakActions.addWord'),
+  };
+
+  const toggleStreakAction = (action: (typeof STREAK_ACTIONS)[number], checked: boolean) => {
+    updateGamification(g => {
+      const next = checked
+        ? [...new Set([...g.settings.streakActions, action])]
+        : g.settings.streakActions.filter(a => a !== action);
+      // Never let the last action be removed — an all-empty selection would
+      // silently disable streaks forever.
+      if (next.length === 0) return g;
+      return { ...g, settings: { ...g.settings, streakActions: next } };
+    });
+  };
+
+  const setDailyGoal = (patch: Partial<{ type: (typeof GOAL_TYPES)[number]; target: number }>) => {
+    updateGamification(g => {
+      const nextSettings = { ...g.settings, dailyGoal: { ...g.settings.dailyGoal, ...patch } };
+      // Changing the type restarts today's count; a target tweak keeps progress.
+      const daily = patch.type !== undefined && patch.type !== g.goals.daily.type
+        ? { type: nextSettings.dailyGoal.type, target: nextSettings.dailyGoal.target, current: 0, date: getLocalDateString(), completed: false }
+        : { ...g.goals.daily, type: nextSettings.dailyGoal.type, target: nextSettings.dailyGoal.target };
+      return { ...g, settings: nextSettings, goals: { ...g.goals, daily } };
+    });
+  };
+
+  const setWeeklyGoal = (patch: Partial<{ type: (typeof GOAL_TYPES)[number]; target: number }>) => {
+    updateGamification(g => {
+      const nextSettings = { ...g.settings, weeklyGoal: { ...g.settings.weeklyGoal, ...patch } };
+      const weekly = patch.type !== undefined && patch.type !== g.goals.weekly.type
+        ? { type: nextSettings.weeklyGoal.type, target: nextSettings.weeklyGoal.target, current: 0, weekStart: getWeekStart(), completed: false }
+        : { ...g.goals.weekly, type: nextSettings.weeklyGoal.type, target: nextSettings.weeklyGoal.target };
+      return { ...g, settings: nextSettings, goals: { ...g.goals, weekly } };
+    });
+  };
+
+  return (
+    <div className="divide-y divide-border/50">
+      {/* Enable/disable */}
+      <div className="flex items-center justify-between gap-4 px-4 py-4 sm:px-5">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-primary/10">
+            <Zap className="h-4 w-4 text-primary" />
+          </div>
+          <div className="min-w-0">
+            <p className="text-sm font-medium">{t('settings.gamification.enabled')}</p>
+            <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">{t('settings.gamification.enabledDesc')}</p>
+          </div>
+        </div>
+        <Switch
+          checked={settings.enabled}
+          onCheckedChange={(val) => updateGamification(g => ({ ...g, settings: { ...g.settings, enabled: val } }))}
+        />
+      </div>
+
+      {/* Streak actions */}
+      <div className="space-y-3 px-4 py-4 sm:px-5">
+        <div className="flex items-center gap-2">
+          <Flame className="h-4 w-4 text-[#E36F1C]" />
+          <p className="text-sm font-medium">{t('settings.gamification.streakActions.title')}</p>
+        </div>
+        <p className="text-xs text-muted-foreground">{t('settings.gamification.streakActions.desc')}</p>
+        <div className="flex flex-wrap gap-2">
+          {STREAK_ACTIONS.map(action => {
+            const active = settings.streakActions.includes(action);
+            return (
+              <label
+                key={action}
+                className={cn(
+                  'inline-flex cursor-pointer items-center gap-2 rounded-full border px-3 py-1.5 text-sm font-medium transition-all',
+                  active ? 'border-primary/30 bg-primary/10 text-primary' : 'border-hairline bg-muted/30 text-muted-foreground hover:border-primary/30',
+                )}
+              >
+                <input
+                  type="checkbox"
+                  className="sr-only"
+                  checked={active}
+                  onChange={(e) => toggleStreakAction(action, e.target.checked)}
+                />
+                {streakActionLabels[action]}
+              </label>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Optional streak freeze */}
+      <div className="flex items-center justify-between gap-4 border-t border-hairline px-4 py-4 sm:px-5">
+        <div className="min-w-0">
+          <p className="text-sm font-medium">{t('settings.gamification.streakFreeze')}</p>
+          <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
+            {t('settings.gamification.streakFreezeDesc')}
+          </p>
+        </div>
+        <Switch
+          checked={settings.streakFreeze}
+          onCheckedChange={(val) => updateGamification(g => ({
+            ...g,
+            settings: { ...g.settings, streakFreeze: val },
+            streak: { ...g.streak, freezeAvailable: val && g.streak.freezeAvailable },
+          }))}
+        />
+      </div>
+
+      {/* Daily goal */}
+      <div className="space-y-3 px-4 py-4 sm:px-5">
+        <div className="flex items-center gap-2">
+          <Target className="h-4 w-4 text-primary" />
+          <p className="text-sm font-medium">{t('settings.gamification.dailyGoal.title')}</p>
+        </div>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div className="space-y-2">
+            <Label className="text-sm font-medium">{t('settings.gamification.dailyGoal.type')}</Label>
+            <Select value={settings.dailyGoal.type} onValueChange={(val) => val && setDailyGoal({ type: val as (typeof GOAL_TYPES)[number] })}>
+              <SelectTrigger className="w-full"><SelectValue placeholder={t('settings.gamification.dailyGoal.typePlaceholder')} /></SelectTrigger>
+              <SelectContent>
+                {goalTypeOptions.map(opt => <SelectItem key={opt.value} value={opt.value}>{opt.label}</SelectItem>)}
+              </SelectContent>
+            </Select>
+          </div>
+          <div className="space-y-2">
+            <Label className="text-sm font-medium">{t('settings.gamification.dailyGoal.target')}</Label>
+            <Input
+              type="number"
+              min="1"
+              max="10000"
+              value={settings.dailyGoal.target}
+              onChange={(e) => setDailyGoal({ target: Math.max(1, parseInt(e.target.value, 10) || 1) })}
+              className="w-full"
+            />
+          </div>
+        </div>
+        <p className="text-xs text-muted-foreground">
+          {t('settings.gamification.dailyGoal.current', { current: goals.daily.current, target: settings.dailyGoal.target })}
+        </p>
+      </div>
+
+      {/* Weekly goal */}
+      <div className="space-y-3 px-4 py-4 sm:px-5">
+        <div className="flex items-center gap-2">
+          <Target className="h-4 w-4 text-primary" />
+          <p className="text-sm font-medium">{t('settings.gamification.weeklyGoal.title')}</p>
+        </div>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div className="space-y-2">
+            <Label className="text-sm font-medium">{t('settings.gamification.weeklyGoal.type')}</Label>
+            <Select value={settings.weeklyGoal.type} onValueChange={(val) => val && setWeeklyGoal({ type: val as (typeof GOAL_TYPES)[number] })}>
+              <SelectTrigger className="w-full"><SelectValue placeholder={t('settings.gamification.weeklyGoal.typePlaceholder')} /></SelectTrigger>
+              <SelectContent>
+                {goalTypeOptions.map(opt => <SelectItem key={opt.value} value={opt.value}>{opt.label}</SelectItem>)}
+              </SelectContent>
+            </Select>
+          </div>
+          <div className="space-y-2">
+            <Label className="text-sm font-medium">{t('settings.gamification.weeklyGoal.target')}</Label>
+            <Input
+              type="number"
+              min="1"
+              max="100000"
+              value={settings.weeklyGoal.target}
+              onChange={(e) => setWeeklyGoal({ target: Math.max(1, parseInt(e.target.value, 10) || 1) })}
+              className="w-full"
+            />
+          </div>
+        </div>
+        <p className="text-xs text-muted-foreground">
+          {t('settings.gamification.weeklyGoal.current', { current: goals.weekly.current, target: settings.weeklyGoal.target })}
+        </p>
+      </div>
+
+      {/* Notifications */}
+      <div className="flex items-center justify-between gap-4 px-4 py-4 sm:px-5">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-primary/10">
+            <Bell className="h-4 w-4 text-primary" />
+          </div>
+          <div className="min-w-0">
+            <p className="text-sm font-medium">{t('settings.gamification.notifications')}</p>
+            <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">{t('settings.gamification.notificationsDesc')}</p>
+          </div>
+        </div>
+        <Switch
+          checked={settings.notifications}
+          onCheckedChange={(val) => updateGamification(g => ({ ...g, settings: { ...g.settings, notifications: val } }))}
+        />
+      </div>
+
+      {/* Reset */}
+      <div className="px-4 py-4 sm:px-5">
+        <Dialog open={showResetConfirm} onOpenChange={setShowResetConfirm}>
+          <DialogTrigger asChild>
+            <Button variant="outline" className="w-full gap-2 border-destructive/30 text-destructive hover:bg-destructive/10 sm:w-auto">
+              <RotateCcw className="h-4 w-4" />
+              {t('settings.gamification.resetData')}
+            </Button>
+          </DialogTrigger>
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle className="flex items-center gap-2 text-xl font-semibold tracking-tight-apple text-destructive">
+                <AlertTriangle className="h-5 w-5" />
+                {t('settings.gamification.resetConfirmTitle')}
+              </DialogTitle>
+              <DialogDescription className="text-base">{t('settings.gamification.resetConfirmDesc')}</DialogDescription>
+            </DialogHeader>
+            <DialogFooter className="gap-2">
+              <Button variant="outline" onClick={() => setShowResetConfirm(false)}>{t('common.cancel')}</Button>
+              <Button
+                variant="destructive"
+                onClick={() => {
+                  updateGamification(() => createDefaultGamification());
+                  setShowResetConfirm(false);
+                }}
+              >
+                {t('settings.gamification.resetConfirmButton')}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      </div>
+    </div>
+  );
+}
 
 export default function SettingsView() {
   const { 
@@ -72,6 +341,9 @@ export default function SettingsView() {
     deleteLanguage,
     texts,
     vocabulary,
+    gamification,
+    homeLanguage,
+    setHomeLanguage,
     // UI-only screen filters: a backup carries no view state, so importing
     // keeps whatever the user has on screen (an unknown language is coerced
     // back to 'all' by the views).
@@ -82,8 +354,144 @@ export default function SettingsView() {
   } = useApp();
   const { theme, setTheme } = useTheme();
   const { addToast } = useToast();
+  const { t, i18n } = useTranslation();
 
   const [newLang, setNewLang] = useState({ name: '', code: '', url: '' });
+  const [aiKeyInput, setAiKeyInput] = useState('');
+  const [webKeyOptIn, setWebKeyOptIn] = useState(false);
+  // 'stored' = a key exists locally; 'check' = last provider verdict
+  // (null = saved but not yet tested this session).
+  const [aiKeyStatus, setAiKeyStatus] = useState<{ provider: string; stored: boolean; check: string | null } | null>(null);
+  const [aiKeyBusy, setAiKeyBusy] = useState(false);
+  // Model-id check: a display name pasted instead of a slug is rejected by the
+  // provider with an opaque 400, so validate against the public catalog.
+  const [modelIssue, setModelIssue] = useState<{ suggestion?: { id: string; name: string } } | null>(null);
+  // Picker by default for OpenRouter; manual id entry stays an explicit fallback.
+  const [manualModel, setManualModel] = useState(false);
+  // One automatic check per provider per session — opening Settings should
+  // tell the user whether the saved key actually works, without re-testing on
+  // every render or provider flip.
+  const aiAutoCheckedRef = useRef<Set<string>>(new Set());
+  // A provider/model switch or a newer manual check invalidates older async
+  // results so they cannot overwrite the current Settings state.
+  const aiKeyCheckGenerationRef = useRef(0);
+  const currentAiSettingsRef = useRef(settings.ai);
+  currentAiSettingsRef.current = settings.ai;
+
+  const runKeyCheck = async (provider: string, key: string, generation: number) => {
+    const aiConfig = settings.ai;
+    const isCurrent = () => generation === aiKeyCheckGenerationRef.current
+      && provider === aiConfig.provider;
+    if (!isCurrent()) return false;
+    setAiKeyBusy(true);
+    const result = await verifyKey(aiConfig, key);
+    if (!isCurrent()) return false;
+    let modelOk = true;
+    if (result.ok && aiConfig.provider === 'openrouter') {
+      const model = await checkOpenRouterModel(aiConfig.openRouterModel);
+      if (!isCurrent()) return false;
+      if (model.status === 'missing') {
+        modelOk = false;
+        setModelIssue({ suggestion: model.suggestion });
+      } else {
+        setModelIssue(null);
+      }
+    }
+    setAiKeyBusy(false);
+    if (result.ok) {
+      setAiKeyStatus({ provider, stored: true, check: 'ok' });
+      if (!settings.ai.enabled) updateSettings({ ai: { ...currentAiSettingsRef.current, enabled: true } });
+      if (modelOk) addToast(chatText(settings.uiLocale, 'keyVerified'));
+      else addToast(chatText(settings.uiLocale, 'modelInvalid'), 'error');
+      return modelOk;
+    }
+    setAiKeyStatus({ provider, stored: true, check: result.code ?? 'unavailable' });
+    const toastKey = result.code === 'unauthorized'
+      ? 'keyRejected'
+      : result.code === 'forbidden'
+        ? 'keyForbidden'
+        : result.code === 'offline' || result.code === 'timeout'
+          ? 'keyNetwork'
+          : 'keyCheckFailed';
+    addToast(chatText(settings.uiLocale, toastKey), 'error');
+    return false;
+  };
+
+  useEffect(() => {
+    let active = true;
+    const provider = settings.ai.provider;
+    const generation = ++aiKeyCheckGenerationRef.current;
+    setAiKeyBusy(false);
+    void getAiKey(provider).then(key => {
+      if (!active) return;
+      setAiKeyStatus({ provider, stored: !!key, check: null });
+      if (key && !aiAutoCheckedRef.current.has(provider)) {
+        aiAutoCheckedRef.current.add(provider);
+        void runKeyCheck(provider, key, generation);
+      }
+    }).catch(() => { if (active) setAiKeyStatus({ provider, stored: false, check: null }); });
+    return () => { active = false; aiKeyCheckGenerationRef.current++; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settings.ai.provider, settings.ai.openRouterModel]);
+  const aiKeyStored = !!aiKeyStatus && aiKeyStatus.provider === settings.ai.provider && aiKeyStatus.stored;
+
+  const aiKeyStatusText = (): string => {
+    if (!aiKeyStored) return chatText(settings.uiLocale, 'keyMissing');
+    switch (aiKeyStatus?.check) {
+      case 'ok': return chatText(settings.uiLocale, 'keyValid');
+      case 'unauthorized': return chatText(settings.uiLocale, 'keyInvalid');
+      case 'forbidden': return chatText(settings.uiLocale, 'keyForbiddenStatus');
+      case 'offline':
+      case 'timeout': return chatText(settings.uiLocale, 'keyUnverifiedNetwork');
+      default: return chatText(settings.uiLocale, 'keyStored');
+    }
+  };
+
+  const handleSaveAiKey = async () => {
+    const provider = settings.ai.provider;
+    const generation = ++aiKeyCheckGenerationRef.current;
+    const key = aiKeyInput.trim();
+    const formatError = aiKeyFormatError(key);
+    if (formatError) {
+      addToast(chatText(settings.uiLocale, formatError === 'short' ? 'keyTooShort' : formatError === 'whitespace' ? 'keyHasSpaces' : 'keyEmpty'), 'error');
+      return;
+    }
+    setAiKeyBusy(true);
+    try {
+      await setAiKey(provider, key, webKeyOptIn);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      addToast(chatText(settings.uiLocale, message === 'web-opt-in-required' ? 'keyWebOptInRequired' : 'keyError'), 'error');
+      setAiKeyBusy(false);
+      return;
+    }
+    if (generation !== aiKeyCheckGenerationRef.current || provider !== settings.ai.provider) return;
+    setAiKeyInput('');
+    setAiKeyStatus({ provider, stored: true, check: null });
+    addToast(chatText(settings.uiLocale, 'keySaved'));
+    await runKeyCheck(provider, key, generation);
+  };
+
+  const handleTestAiKey = async () => {
+    const provider = settings.ai.provider;
+    const generation = ++aiKeyCheckGenerationRef.current;
+    const key = await getAiKey(provider);
+    if (generation !== aiKeyCheckGenerationRef.current || provider !== settings.ai.provider) return;
+    if (!key) {
+      setAiKeyStatus({ provider, stored: false, check: null });
+      return;
+    }
+    setAiKeyStatus({ provider, stored: true, check: null });
+    await runKeyCheck(provider, key, generation);
+  };
+
+  const handleRemoveAiKey = async () => {
+    const provider = settings.ai.provider;
+    await deleteAiKey(provider);
+    setAiKeyStatus({ provider, stored: false, check: null });
+    addToast(chatText(settings.uiLocale, 'keyRemoved'));
+  };
+
   const [isAddLangOpen, setIsAddLangOpen] = useState(false);
   const [langToEdit, setLangToEdit] = useState<LanguageConfig | null>(null);
   const [editForm, setEditForm] = useState({ name: '', code: '', url: '' });
@@ -119,13 +527,13 @@ export default function SettingsView() {
     const res = await changeDataFolder(path);
     if (res.cancelled) return;
     if (res.error) {
-      addToast(`Couldn't use that folder: ${res.error}`, 'error');
+      addToast(t('toasts.couldNotUseFolder', { error: res.error }), 'error');
       return;
     }
     addToast(
       res.adopted
-        ? 'Switched to the data already in that folder'
-        : 'Your data was moved to the new folder',
+        ? t('toasts.switchedExisting')
+        : t('toasts.dataMoved'),
     );
     // Reboot so every module reads from the new location (boot reads the file).
     window.location.reload();
@@ -138,18 +546,18 @@ export default function SettingsView() {
       const res = await chooseDataFolder();
       if (res.cancelled) return;
       if (res.error) {
-        addToast(`Couldn't use that folder: ${res.error}`, 'error');
+        addToast(t('toasts.couldNotUseFolder', { error: res.error }), 'error');
         return;
       }
       addToast(
         res.adopted
-          ? 'Switched to the data already in that folder'
-          : 'Your data was moved to the new folder',
+          ? t('toasts.switchedExisting')
+          : t('toasts.dataMoved'),
       );
       // Reboot so every module reads from the new location (boot reads the file).
       window.location.reload();
     } catch {
-      addToast('Could not change the data folder', 'error');
+      addToast(t('toasts.couldNotChangeFolder'), 'error');
     } finally {
       setIsChangingFolder(false);
     }
@@ -163,7 +571,7 @@ export default function SettingsView() {
     try {
       await applyDataFolder(`${cloudConfirm.path}/Briklet`);
     } catch {
-      addToast('Could not change the data folder', 'error');
+      addToast(t('toasts.couldNotChangeFolder'), 'error');
     } finally {
       setSwitchingToRoot(null);
     }
@@ -172,8 +580,42 @@ export default function SettingsView() {
   // Roots the user isn't already syncing through — shown as quick-pick buttons.
   const availableCloudRoots = syncStatus?.roots.filter(r => r.name !== syncStatus.root) ?? [];
 
+  // Keep the "home base" language healthy after edit/rename/delete: the stored
+  // homeLanguage might now be stale (renamed code / deleted language). This is
+  // read-only and purely a UI reconciliation — it never mutates state itself.
+  // Reconcile the stored homeLanguage against the current language list so
+  // the Settings UI never points at a stale/renamed/deleted language id.
+  const effectiveHome = homeLanguage && languages.some(l => l.id === homeLanguage)
+    ? homeLanguage
+    : languages[0]?.id ?? 'en';
+
+  // AI translation target: the saved choice while that language exists, else
+  // the home language, else English. The reconciliation is read-only — the
+  // stored setting is never rewritten by simply opening Settings.
+  const translationTargetValue = resolveTranslationTarget(settings.ai.translationTarget, homeLanguage, languages);
+  const translationTargets = languages.some(l => l.id === translationTargetValue)
+    ? languages
+    : [...languages, { id: translationTargetValue, name: translationTargetValue }];
+
+  // Effective UI locale: the saved preference, else whatever i18next resolved
+  // (browser detector), else English.
+  const effectiveUiLocale: UiLocale = isSupportedLocale(settings.uiLocale)
+    ? settings.uiLocale
+    : isSupportedLocale(i18n.resolvedLanguage)
+      ? i18n.resolvedLanguage
+      : 'en';
+
   // Returns the existing language whose id the (name, code) combo would
   // collide with — the duplicate-code guard shared by add + edit dialogs.
+  // When a user renames a language's short code, the app re-keys everything
+  // under the new id (AppContext). The only place that still referenced the
+  // OLD id is this dialog's edit form (prefilled from the stored `lang.id`).
+  // Re-deriving it from the current language list so the dialog always starts
+  // from a valid, present id.
+  const effectiveEditId = langToEdit?.id && languages.some(l => l.id === langToEdit.id)
+    ? langToEdit.id
+    : languages.find(l => l.name === langToEdit?.name)?.id ?? langToEdit?.id ?? '';
+
   const duplicateLanguage = (name: string, code: string, excludeId?: string) => {
     if (!name.trim()) return null;
     const id = deriveLanguageId(name, code);
@@ -189,30 +631,43 @@ export default function SettingsView() {
 
   const handleEditLanguage = () => {
     if (!langToEdit) return;
-    const { id, name } = langToEdit;
+    // Resolve the id we are actually editing against: the stored `langToEdit.id`
+    // may be stale after a rename (the app re-keys under the new id). Edit
+    // against the id that actually exists in the current language list, falling
+    // back to the stored id so the dialog can still be dismissed.
+    const effectiveId = effectiveEditId || langToEdit.id;
+    const existing = languages.find(l => l.id === effectiveId);
+    if (!existing) {
+      // The language the dialog was opened for no longer exists (deleted while
+      // the dialog was open): bail rather than trying to mutate a missing row.
+      setLangToEdit(null);
+      addToast(t('settings.languageNoLongerExists'), 'info');
+      return;
+    }
+    const { name: existingName } = existing;
     const newId = deriveLanguageId(editForm.name, editForm.code);
     const wordsMoved =
-      newId !== id ? Object.values<WordAnnotation>(vocabulary).filter(v => v.language === id).length : 0;
-    updateLanguage(id, {
+      newId !== effectiveId ? Object.values<WordAnnotation>(vocabulary).filter(v => v.language === effectiveId).length : 0;
+    updateLanguage(effectiveId, {
       name: editForm.name,
       code: editForm.code,
       dictionaryUrlTemplate: editForm.url,
     });
-    if (newId !== id) {
+    if (newId !== effectiveId) {
       addToast(
         wordsMoved > 0
-          ? `Renamed ${name} → ${newId} — ${wordsMoved} word${wordsMoved === 1 ? '' : 's'} retagged`
-          : `Renamed ${name} → ${newId}`,
+          ? t('settings.renamedWithWords', { from: existingName, to: newId, count: wordsMoved })
+          : t('settings.renamed', { from: existingName, to: newId }),
       );
     } else {
-      addToast('Language updated');
+      addToast(t('settings.languageUpdated'));
     }
     setLangToEdit(null);
   };
 
   const exportData = () => {
-    downloadBackup({ texts, vocabulary, languages, settings });
-    addToast('Backup downloaded!');
+    downloadBackup({ texts, vocabulary, languages, settings, gamification });
+    addToast(t('toasts.backupDownloaded'));
   };
 
   const isValidState = (data: unknown): data is AppState => {
@@ -235,7 +690,7 @@ export default function SettingsView() {
       try {
         const data = JSON.parse(event.target?.result as string);
         if (!isValidState(data)) {
-          addToast('Invalid backup file format', 'error');
+          addToast(t('toasts.invalidBackup'), 'error');
           return;
         }
         // Pick only the known AppState fields (backups also carry version/exportedAt).
@@ -246,12 +701,13 @@ export default function SettingsView() {
           vocabulary: data.vocabulary,
           languages: data.languages,
           settings: data.settings,
+          gamification: data.gamification ?? createDefaultGamification(),
           readingProgress: {},
           preferences,
         });
-        addToast('Backup imported successfully!');
+        addToast(t('toasts.backupImported'));
       } catch {
-        addToast('Failed to import data. Invalid file format.', 'error');
+        addToast(t('toasts.importFailed'), 'error');
       }
     };
     reader.readAsText(file);
@@ -261,7 +717,7 @@ export default function SettingsView() {
 
   const handleClearAllData = () => {
     resetData();
-    addToast('All data cleared', 'info');
+    addToast(t('toasts.allDataCleared'), 'info');
   };
 
   const formatBytes = (n: number): string => {
@@ -286,12 +742,12 @@ export default function SettingsView() {
     if (!langToDelete) return;
     deleteLanguage(langToDelete.id);
     const removed: string[] = [];
-    if (langTextCount > 0) removed.push(`${langTextCount} text${langTextCount === 1 ? '' : 's'}`);
-    if (langWordCount > 0) removed.push(`${langWordCount} word${langWordCount === 1 ? '' : 's'}`);
+    if (langTextCount > 0) removed.push(t('settings.textCount', { count: langTextCount }));
+    if (langWordCount > 0) removed.push(t('settings.wordCount', { count: langWordCount }));
     addToast(
       removed.length > 0
-        ? `Deleted ${langToDelete.name} and its ${removed.join(', ')}`
-        : `Deleted ${langToDelete.name}`,
+        ? t('toasts.languageDeletedWith', { name: langToDelete.name, items: removed.join(', ') })
+        : t('toasts.languageDeleted', { name: langToDelete.name }),
       'info',
     );
     setLangToDelete(null);
@@ -299,65 +755,96 @@ export default function SettingsView() {
 
   const openEditDialog = (lang: LanguageConfig) => {
     setLangToEdit(lang);
-    setEditForm({ name: lang.name, code: lang.id, url: lang.dictionaryUrlTemplate ?? '' });
+    // Prefill from the live language so a stale edit dialog (opened before a
+    // rename landed) always starts from the current code name.
+    const live = languages.find(l => l.id === lang.id) ?? lang;
+    setEditForm({ name: live.name, code: live.id, url: live.dictionaryUrlTemplate ?? '' });
   };
 
   const ankiFields = [
-    { key: 'definition' as const, label: 'Include Definition' },
-    { key: 'imageUrl' as const, label: 'Include Image URL' },
-    { key: 'tags' as const, label: 'Include Tags' },
-    { key: 'sourceText' as const, label: 'Include Source Text Title' },
+    { key: 'definition' as const, label: t('settings.includeDefinition') },
+    { key: 'imageUrl' as const, label: t('settings.includeImageUrl') },
+    { key: 'tags' as const, label: t('settings.includeTags') },
+    { key: 'sourceText' as const, label: t('settings.includeSourceText') },
   ];
 
   return (
     <PageLayout className="space-y-0">
-      <PageHeader icon={Settings2} title="Settings" subtitle="Manage your preferences, languages and data." />
+      <PageHeader icon={Settings2} title={t('settings.title')} subtitle={t('settings.subtitle')} />
 
       <div className="mt-7 space-y-7 sm:mt-8 sm:space-y-8">
         {/* Appearance */}
         <section>
           <h3 className="flex items-center gap-2 text-lg font-semibold tracking-tight-apple">
             <Sun className="h-4 w-4 text-primary" />
-            Appearance
+            {t('settings.appearance')}
           </h3>
-          <p className="mt-1 text-sm text-muted-foreground">Customize how Briklet looks.</p>
+          <p className="mt-1 text-sm text-muted-foreground">{t('settings.appearanceDesc')}</p>
           <div className="mt-4 rounded-2xl border border-hairline bg-card px-4 py-4 sm:px-5 flex flex-col items-stretch gap-4 sm:flex-row sm:items-center sm:justify-between">
             <div className="space-y-0.5">
-              <Label className="text-sm font-medium">Theme</Label>
-              <p className="text-xs text-muted-foreground">Choose your preferred color theme.</p>
+              <Label className="text-sm font-medium">{t('settings.theme')}</Label>
+              <p className="text-xs text-muted-foreground">{t('settings.themeDesc')}</p>
             </div>
             <Select
               value={theme}
               onValueChange={(val) => setTheme((val ?? 'system') as 'light' | 'dark' | 'system')}
               items={[
-                { value: 'light', label: 'Light' },
-                { value: 'dark', label: 'Dark' },
-                { value: 'system', label: 'System' },
+                { value: 'light', label: t('settings.themeLight') },
+                { value: 'dark', label: t('settings.themeDark') },
+                { value: 'system', label: t('settings.themeSystem') },
               ]}
             >
               <SelectTrigger className="w-full sm:w-36 data-[size=default]:h-11">
                 <Sun className="h-4 w-4 mr-2" />
-                <SelectValue placeholder="Theme" />
+                <SelectValue placeholder={t('settings.theme')} />
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="light">
                   <div className="flex items-center gap-2">
                     <Sun className="h-4 w-4" />
-                    Light
+                    {t('settings.themeLight')}
                   </div>
                 </SelectItem>
                 <SelectItem value="dark">
                   <div className="flex items-center gap-2">
                     <Moon className="h-4 w-4" />
-                    Dark
+                    {t('settings.themeDark')}
                   </div>
                 </SelectItem>
                 <SelectItem value="system">
                   <div className="flex items-center gap-2">
                     <Monitor className="h-4 w-4" />
-                    System
+                    {t('settings.themeSystem')}
                   </div>
                 </SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+        </section>
+
+        {/* Interface language — chrome locale, independent of content languages */}
+        <section>
+          <h3 className="flex items-center gap-2 text-lg font-semibold tracking-tight-apple">
+            <Globe className="h-4 w-4 text-primary" />
+            {t('settings.uiLanguageTitle')}
+          </h3>
+          <p className="mt-1 text-sm text-muted-foreground">{t('settings.uiLanguageDesc')}</p>
+          <div className="mt-4 flex flex-col items-stretch gap-4 rounded-2xl border border-hairline bg-card px-4 py-4 sm:flex-row sm:items-center sm:justify-between sm:px-5">
+            <div className="space-y-0.5">
+              <Label className="text-sm font-medium">{t('settings.interfaceLanguage')}</Label>
+            </div>
+            <Select
+              value={effectiveUiLocale}
+              onValueChange={(val) => { if (val) updateSettings({ uiLocale: val as UiLocale }); }}
+            >
+              <SelectTrigger data-testid="ui-language-select" className="w-full sm:w-48 data-[size=default]:h-11 " aria-label={t('settings.interfaceLanguage')}>
+                <Globe className="h-4 w-4 mr-2" />
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {SUPPORTED_UI_LOCALES.map(locale => (
+                  <SelectItem key={locale} value={locale}>{LOCALE_LABELS[locale]}</SelectItem>
+                ))}
               </SelectContent>
             </Select>
           </div>
@@ -367,13 +854,13 @@ export default function SettingsView() {
         <section className="touch-only-setting">
           <h3 className="flex items-center gap-2 text-lg font-semibold tracking-tight-apple">
             <MousePointer2 className="h-4 w-4 text-primary" />
-            Reading Gestures
+            {t('settings.gestures')}
           </h3>
-          <p className="mt-1 text-sm text-muted-foreground">Choose how word taps behave while reading.</p>
+          <p className="mt-1 text-sm text-muted-foreground">{t('settings.gesturesDesc')}</p>
           <div className="mt-4 flex flex-col items-stretch gap-4 rounded-2xl border border-hairline bg-card px-4 py-4 sm:flex-row sm:items-center sm:justify-between sm:px-5">
             <div className="space-y-0.5">
-              <Label className="text-sm font-medium">Double-tap a word</Label>
-              <p className="text-xs text-muted-foreground">Single tap opens the editor. Press and hold opens quick status.</p>
+              <Label className="text-sm font-medium">{t('settings.doubleTap')}</Label>
+              <p className="text-xs text-muted-foreground">{t('settings.doubleTapDesc')}</p>
             </div>
             <Select
               value={settings.doubleTapAction}
@@ -381,28 +868,30 @@ export default function SettingsView() {
                 if (value) updateSettings({ doubleTapAction: value as AppState['settings']['doubleTapAction'] });
               }}
               items={[
-                { value: 'ignore', label: 'Mark Ignored' },
-                { value: 'learning-1', label: 'Mark Familiar' },
-                { value: 'learning-2', label: 'Mark Learning' },
-                { value: 'learning-3', label: 'Mark Solid' },
-                { value: 'known', label: 'Mark Known' },
-                { value: 'annotate', label: 'Open annotation editor' },
-                { value: 'dictionary', label: 'Open dictionary' },
-                { value: 'none', label: 'Do nothing' },
+                { value: 'ignore', label: t('settings.doubleTapAction.ignore') },
+                { value: 'learning-1', label: t('settings.doubleTapAction.learning1') },
+                { value: 'learning-2', label: t('settings.doubleTapAction.learning2') },
+                { value: 'learning-3', label: t('settings.doubleTapAction.learning3') },
+                { value: 'known', label: t('settings.doubleTapAction.known') },
+                { value: 'annotate', label: t('settings.doubleTapAction.annotate') },
+                { value: 'dictionary', label: t('settings.doubleTapAction.dictionary') },
+                { value: 'ai-translate', label: t('settings.doubleTapAction.aiTranslate') },
+                { value: 'none', label: t('settings.doubleTapAction.none') },
               ]}
             >
               <SelectTrigger className="w-full sm:w-64">
-                <SelectValue placeholder="Choose an action" />
+                <SelectValue placeholder={t('settings.chooseAction')} />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="ignore">Mark Ignored</SelectItem>
-                <SelectItem value="learning-1">Mark Familiar</SelectItem>
-                <SelectItem value="learning-2">Mark Learning</SelectItem>
-                <SelectItem value="learning-3">Mark Solid</SelectItem>
-                <SelectItem value="known">Mark Known</SelectItem>
-                <SelectItem value="annotate">Open annotation editor</SelectItem>
-                <SelectItem value="dictionary">Open dictionary</SelectItem>
-                <SelectItem value="none">Do nothing</SelectItem>
+                <SelectItem value="ignore">{t('settings.doubleTapAction.ignore')}</SelectItem>
+                <SelectItem value="learning-1">{t('settings.doubleTapAction.learning1')}</SelectItem>
+                <SelectItem value="learning-2">{t('settings.doubleTapAction.learning2')}</SelectItem>
+                <SelectItem value="learning-3">{t('settings.doubleTapAction.learning3')}</SelectItem>
+                <SelectItem value="known">{t('settings.doubleTapAction.known')}</SelectItem>
+                <SelectItem value="annotate">{t('settings.doubleTapAction.annotate')}</SelectItem>
+                <SelectItem value="dictionary">{t('settings.doubleTapAction.dictionary')}</SelectItem>
+                <SelectItem value="ai-translate">{t('settings.doubleTapAction.aiTranslate')}</SelectItem>
+                <SelectItem value="none">{t('settings.doubleTapAction.none')}</SelectItem>
               </SelectContent>
             </Select>
           </div>
@@ -414,19 +903,52 @@ export default function SettingsView() {
             <div>
               <h3 className="flex items-center gap-2 text-lg font-semibold tracking-tight-apple">
                 <Languages className="h-4 w-4 text-primary" />
-                Languages
+                {t('settings.languagesTitle')}
               </h3>
-              <p className="mt-1 text-sm text-muted-foreground">Manage languages you are learning.</p>
+              <p className="mt-1 text-sm text-muted-foreground">{t('settings.languagesDesc')}</p>
             </div>
-            <Button variant="outline" className="gap-2 h-11 w-full sm:w-auto shrink-0" onClick={() => setIsAddLangOpen(true)}>
-              <Plus className="h-4 w-4" />
-              Add Language
-            </Button>
+            <div className="flex gap-2 shrink-0">
+              <Select
+                value={effectiveHome}
+                onValueChange={(val) => { if (val) setHomeLanguage(val); }}
+              >
+                <SelectTrigger data-testid="home-language-select" className="w-full sm:w-48 h-11">
+                  <Globe className="h-4 w-4 mr-2" />
+                  <SelectValue placeholder={t('settings.homeLanguagePlaceholder')} />
+                </SelectTrigger>
+                <SelectContent>
+                  {languages.map(lang => (
+                    <SelectItem
+                      key={lang.id}
+                      value={lang.id}
+                      label={lang.name}
+                    >
+                      <div className="flex items-center gap-2">
+                        <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-primary/10 text-primary">
+                          {lang.id.substring(0, 2).toUpperCase()}
+                        </span>
+                        <span className="text-sm">{lang.name}</span>
+                        {lang.id === effectiveHome && (
+                          <span className="ml-auto text-[10px] font-mono font-bold uppercase tracking-wider text-primary">
+                            {t('settings.homeBadge')}
+                          </span>
+                        )}
+                      </div>
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <Button variant="outline" className="gap-2 h-11 w-full sm:w-auto" onClick={() => setIsAddLangOpen(true)}>
+                <Plus className="h-4 w-4" />
+                {t('settings.addLanguage')}
+              </Button>
+            </div>
           </div>
           <div className="mt-4 rounded-2xl border border-hairline bg-card overflow-hidden">
             {languages.map((lang, index) => (
               <div
                 key={lang.id}
+                data-slot="language-row"
                 className={cn(
                   "flex items-center gap-3 px-4 py-3.5 sm:gap-4 sm:px-5 sm:py-4",
                   index > 0 && "border-t border-hairline",
@@ -441,37 +963,56 @@ export default function SettingsView() {
                     <p className="text-xs text-muted-foreground truncate mt-0.5">{lang.dictionaryUrlTemplate}</p>
                   )}
                 </div>
+                <div className={cn("shrink-0", lang.id === effectiveHome && "flex items-center")}>
+                  {lang.id === effectiveHome && (
+                    <span className="flex items-center gap-1.5 rounded-full bg-primary/10 px-2 py-0.5">
+                      <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground">
+                        <Check className="h-2.5 w-2.5" />
+                      </span>
+                      <span className="text-[10px] font-mono font-bold uppercase tracking-wider text-primary">
+                        {t('settings.homeBadge')}
+                      </span>
+                    </span>
+                  )}
+                </div>
                 <DropdownMenu>
                   <DropdownMenuTrigger asChild>
-                    <Button variant="ghost" size="icon" className="h-11 w-11 shrink-0" aria-label={`Actions for ${lang.name}`}>
+                    <Button variant="ghost" size="icon" className="h-11 w-11 shrink-0" aria-label={t('settings.actionsForAria', { name: lang.name })}>
                       <MoreHorizontal className="h-4 w-4" />
                     </Button>
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="end">
                     <DropdownMenuItem onClick={() => openEditDialog(lang)}>
                       <Pencil className="h-4 w-4 mr-2" />
-                      Edit
+                      {t('common.edit')}
                     </DropdownMenuItem>
                     <DropdownMenuItem onClick={() => openEditDialog(lang)}>
                       <Globe className="h-4 w-4 mr-2" />
-                      Change URL
+                      {t('settings.changeUrl')}
                     </DropdownMenuItem>
                     <DropdownMenuSeparator />
                     <DropdownMenuItem
                       className="text-destructive"
-                      disabled={languages.length <= 1}
                       onClick={() => setLangToDelete(lang)}
                     >
                       <Trash2 className="h-4 w-4 mr-2" />
-                      Delete
+                      {t('common.delete')}
                     </DropdownMenuItem>
+                    {lang.id !== effectiveHome && (
+                      <DropdownMenuItem
+                        onClick={() => setHomeLanguage(lang.id)}
+                      >
+                        <Check className="h-4 w-4 mr-2" />
+                        {t('settings.makeHome')}
+                      </DropdownMenuItem>
+                    )}
                   </DropdownMenuContent>
                 </DropdownMenu>
               </div>
             ))}
             {languages.length === 0 && (
               <p className="px-5 py-6 text-sm text-muted-foreground">
-                No languages yet — add one to get started.
+                {t('settings.noLanguages')}
               </p>
             )}
           </div>
@@ -481,9 +1022,9 @@ export default function SettingsView() {
         <section>
           <h3 className="flex items-center gap-2 text-lg font-semibold tracking-tight-apple">
             <Download className="h-4 w-4 text-primary" />
-            Anki Export
+            {t('settings.ankiExport')}
           </h3>
-          <p className="mt-1 text-sm text-muted-foreground">Configure fields included in CSV export.</p>
+          <p className="mt-1 text-sm text-muted-foreground">{t('settings.ankiDesc')}</p>
           <div className="mt-4 rounded-2xl border border-hairline bg-card px-4 sm:px-5 divide-y divide-border/50">
             {ankiFields.map(field => (
               <div key={field.key} className="flex items-center justify-between py-4">
@@ -500,13 +1041,25 @@ export default function SettingsView() {
           </div>
         </section>
 
+        {/* Gamification */}
+        <section>
+          <h3 className="flex items-center gap-2 text-lg font-semibold tracking-tight-apple">
+            <Target className="h-4 w-4 text-primary" />
+            {t('settings.gamificationTitle')}
+          </h3>
+          <p className="mt-1 text-sm text-muted-foreground">{t('settings.gamificationDesc')}</p>
+          <div className="mt-4 overflow-hidden rounded-2xl border border-hairline bg-card">
+            <GamificationSettingsPanel />
+          </div>
+        </section>
+
         {/* Data & Storage */}
         <section>
           <h3 className="flex items-center gap-2 text-lg font-semibold tracking-tight-apple">
             <HardDrive className="h-4 w-4 text-primary" />
-            Data &amp; Storage
+            {t('settings.dataStorage')}
           </h3>
-          <p className="mt-1 text-sm text-muted-foreground">Where your texts, vocabulary, and settings live.</p>
+          <p className="mt-1 text-sm text-muted-foreground">{t('settings.dataStorageDesc')}</p>
           <div className="mt-4 rounded-2xl border border-hairline bg-card overflow-hidden">
             <div className="flex flex-col gap-3 px-4 py-4 sm:flex-row sm:items-center sm:justify-between sm:px-5">
               <div className="flex items-center gap-3 min-w-0">
@@ -515,12 +1068,12 @@ export default function SettingsView() {
                 </div>
                 <div className="min-w-0">
                   <p className="font-medium text-sm">
-                    {storageInfo?.kind === 'desktop' ? 'Local folder' : 'Local browser storage'}
+                    {storageInfo?.kind === 'desktop' ? t('settings.localFolder') : t('settings.localBrowser')}
                   </p>
                   <p className="text-xs leading-relaxed text-muted-foreground mt-0.5">
                     {storageInfo?.kind === 'desktop'
-                      ? 'Your texts, vocabulary, and settings live in a local folder.'
-                      : 'Your data is stored locally on this device.'}
+                      ? t('settings.localFolderDesc')
+                      : t('settings.localBrowserDesc')}
                   </p>
                   {storageInfo?.kind === 'desktop' && storageInfo.path && (
                     <p className="text-xs text-muted-foreground/70 font-mono truncate mt-1 max-w-[260px] sm:max-w-sm">
@@ -531,7 +1084,7 @@ export default function SettingsView() {
               </div>
               {storageInfo?.sizeBytes !== undefined && (
                 <span className="ml-[52px] text-xs text-muted-foreground whitespace-nowrap sm:ml-0">
-                  {formatBytes(storageInfo.sizeBytes)} used
+                  {t('settings.used', { size: formatBytes(storageInfo.sizeBytes) })}
                 </span>
               )}
             </div>
@@ -543,16 +1096,15 @@ export default function SettingsView() {
                   <p className="flex items-center gap-2 text-sm text-foreground">
                     <CheckCircle2 className="h-4 w-4 text-green-500 shrink-0" />
                     <span>
-                      <span className="font-medium">Syncing via {syncStatus.root}</span>
-                      <span className="text-muted-foreground"> — your data follows you to other computers.</span>
+                      <span className="font-medium">{t('settings.syncingVia', { root: syncStatus.root })}</span>
+                      <span className="text-muted-foreground">{t('settings.syncingSuffix')}</span>
                     </span>
                   </p>
                 ) : (
                   <p className="flex items-start gap-2 text-sm text-muted-foreground">
                     <Cloud className="h-4 w-4 mt-0.5 shrink-0" />
                     <span>
-                      Not syncing. Put this folder inside a cloud-synced location
-                      (Dropbox, iCloud Drive, Google Drive…) to access your data on other devices.
+                      {t('settings.notSyncing')}
                     </span>
                   </p>
                 )}
@@ -568,7 +1120,7 @@ export default function SettingsView() {
                         onClick={() => setCloudConfirm({ name: root.name, path: root.path })}
                       >
                         <Cloud className="h-4 w-4" />
-                        {switchingToRoot === root.name ? 'Setting up…' : `Use ${root.name}`}
+                        {switchingToRoot === root.name ? t('settings.settingUp') : t('settings.useRoot', { name: root.name })}
                       </Button>
                     ))}
                   </div>
@@ -578,15 +1130,15 @@ export default function SettingsView() {
 
             {storageInfo?.kind === 'desktop' && (
               <div className="border-t border-hairline px-4 py-4 sm:px-5">
-                <p className="mb-3 text-xs font-medium text-muted-foreground">Storage location</p>
+                <p className="mb-3 text-xs font-medium text-muted-foreground">{t('settings.storageLocation')}</p>
                 <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
                   <Button variant="outline" className="gap-2 h-11 w-full sm:w-auto" onClick={handleChangeFolder} disabled={isChangingFolder}>
                     <FolderOpen className="h-4 w-4" />
-                    {isChangingFolder ? 'Choosing…' : 'Change Folder…'}
+                    {isChangingFolder ? t('settings.choosing') : t('settings.changeFolder')}
                   </Button>
                   <Button variant="outline" className="gap-2 h-11 w-full sm:w-auto" onClick={() => { void revealInFinder(); }}>
                     <Folder className="h-4 w-4" />
-                    Show in Finder
+                    {t('settings.showInFinder')}
                   </Button>
                 </div>
               </div>
@@ -598,14 +1150,14 @@ export default function SettingsView() {
                   <FileJson className="h-4 w-4 text-primary" />
                 </div>
                 <div>
-                  <p className="font-medium text-sm">Backup</p>
-                  <p className="text-xs text-muted-foreground mt-0.5">Move your data between devices.</p>
+                  <p className="font-medium text-sm">{t('settings.backup')}</p>
+                  <p className="text-xs text-muted-foreground mt-0.5">{t('settings.backupDesc')}</p>
                 </div>
               </div>
               <div className="mt-4 flex flex-col gap-2 sm:mt-0 sm:flex-row sm:shrink-0">
                 <Button variant="outline" className="gap-2 h-11 w-full sm:w-auto" onClick={exportData}>
                   <Download className="h-4 w-4" />
-                  Export Backup
+                  {t('settings.exportBackup')}
                 </Button>
                 <input
                   ref={importInputRef}
@@ -620,7 +1172,7 @@ export default function SettingsView() {
                   onClick={() => importInputRef.current?.click()}
                 >
                   <Upload className="h-4 w-4" />
-                  Import Backup
+                  {t('settings.importBackup')}
                 </Button>
               </div>
             </div>
@@ -635,15 +1187,12 @@ export default function SettingsView() {
                 className="gap-1.5 text-muted-foreground"
                 onClick={() => setShowSyncHelp(v => !v)}
               >
-                How syncing works
+                {t('settings.howSyncing')}
                 <ChevronDown className={cn('h-3.5 w-3.5 transition-transform duration-200', showSyncHelp && 'rotate-180')} />
               </Button>
               {showSyncHelp && (
                 <p className="mt-2 text-sm text-muted-foreground max-w-md leading-relaxed">
-                  Briklet keeps everything in one folder — texts, vocabulary, progress. Choose a
-                  cloud-synced folder and your data is automatically mirrored by your cloud app
-                  (Dropbox, iCloud, Google Drive…). On another computer, install Briklet and pick
-                  the same folder — it will use the data that's already there.
+                  {t('settings.howSyncingBody')}
                 </p>
               )}
             </div>
@@ -652,6 +1201,70 @@ export default function SettingsView() {
 
       </div>
 
+      <section className="mt-8" aria-labelledby="ai-settings-title" id="ai-settings">
+        <h3 id="ai-settings-title" className="flex items-center gap-2 font-heading text-lg font-semibold"><Sparkles className="size-4 text-primary" />{chatText(settings.uiLocale, 'settingsTitle')}</h3>
+        <p className="mt-1 text-sm text-muted-foreground">{chatText(settings.uiLocale, 'settingsDesc')}</p>
+        <div className="mt-4 overflow-hidden rounded-2xl border border-hairline bg-card">
+          <div className="flex items-center justify-between gap-4 border-b border-hairline p-4 sm:p-5">
+            <div><Label htmlFor="ai-enabled">{chatText(settings.uiLocale, 'enable')}</Label><p className="mt-1 max-w-xl text-xs leading-relaxed text-muted-foreground">{chatText(settings.uiLocale, 'privacy')}</p></div>
+            <Switch id="ai-enabled" checked={settings.ai.enabled} onCheckedChange={enabled => updateSettings({ ai: { ...settings.ai, enabled } })} />
+          </div>
+          <div className="grid gap-5 p-4 sm:grid-cols-2 sm:p-5">
+            <div className="space-y-2"><Label htmlFor="ai-provider">{chatText(settings.uiLocale, 'provider')}</Label>
+              <Select value={settings.ai.provider} onValueChange={provider => { if (provider) { setAiKeyInput(''); updateSettings({ ai: { ...settings.ai, provider: provider as 'openrouter' | 'anthropic' } }); } }}>
+                <SelectTrigger id="ai-provider" className="w-full min-h-11"><SelectValue /></SelectTrigger>
+                <SelectContent><SelectItem value="openrouter">OpenRouter</SelectItem><SelectItem value="anthropic">Anthropic</SelectItem></SelectContent>
+              </Select>
+            </div>
+            <div className="min-w-0 space-y-2"><Label id="ai-model-label" htmlFor={settings.ai.provider === 'openrouter' && !manualModel ? undefined : 'ai-model'}>{chatText(settings.uiLocale, 'model')}</Label>
+              {settings.ai.provider === 'openrouter' && !manualModel ? (
+                <AiModelPicker onManualEntry={() => { setManualModel(true); setModelIssue(null); }} />
+              ) : (
+                <Input id="ai-model" className="min-h-11 font-mono" value={settings.ai.provider === 'openrouter' ? settings.ai.openRouterModel : settings.ai.anthropicModel} onChange={event => { setModelIssue(null); updateSettings({ ai: { ...settings.ai, [settings.ai.provider === 'openrouter' ? 'openRouterModel' : 'anthropicModel']: event.target.value } }); }} />
+              )}
+              {settings.ai.provider === 'openrouter' && (
+                <div className="space-y-1">
+                  <p className="text-xs text-muted-foreground">{chatText(settings.uiLocale, manualModel ? 'modelHelp' : 'modelPickerHelp')}</p>
+                  {manualModel && modelIssue && (
+                    <div className="rounded-lg border border-destructive/30 bg-destructive/5 p-2 text-xs leading-relaxed text-destructive">
+                      <p>{chatText(settings.uiLocale, 'modelInvalid')}</p>
+                      {modelIssue.suggestion && (
+                        <Button type="button" variant="outline" size="sm" className="mt-1.5 min-h-8 max-w-full" onClick={() => { const id = modelIssue.suggestion!.id; updateSettings({ ai: { ...settings.ai, openRouterModel: id } }); setModelIssue(null); addToast(chatText(settings.uiLocale, 'modelApplied')); }}>
+                          <span className="truncate">{chatText(settings.uiLocale, 'modelUseSuggestion')} · {modelIssue.suggestion.id}</span>
+                        </Button>
+                      )}
+                    </div>
+                  )}
+                  <button type="button" className="text-xs font-semibold text-primary underline-offset-2 hover:underline" onClick={() => { setManualModel(!manualModel); setModelIssue(null); }}>
+                    {chatText(settings.uiLocale, manualModel ? 'pickFromList' : 'manualEntry')}
+                  </button>
+                </div>
+              )}
+            </div>
+            <div className="space-y-2"><Label htmlFor="ai-target">{chatText(settings.uiLocale, 'translateInto')}</Label>
+              <Select value={translationTargetValue} onValueChange={target => { if (target) updateSettings({ ai: { ...settings.ai, translationTarget: target } }); }}>
+                <SelectTrigger id="ai-target" className="w-full min-h-11"><SelectValue /></SelectTrigger>
+                <SelectContent>{translationTargets.map(lang => <SelectItem key={lang.id} value={lang.id}>{lang.name}</SelectItem>)}</SelectContent>
+              </Select>
+              <p className="text-xs leading-relaxed text-muted-foreground">{chatText(settings.uiLocale, 'translateIntoHelp')}</p>
+            </div>
+            <div className="space-y-3 sm:col-span-2">
+              <Label htmlFor="ai-key">{chatText(settings.uiLocale, 'apiKey')}</Label>
+              <p role="status" className="text-xs text-muted-foreground">{aiKeyStatusText()}</p>
+              <div className="flex flex-col gap-2 sm:flex-row"><Input id="ai-key" className="min-h-11 flex-1" type="password" autoComplete="off" value={aiKeyInput} onChange={event => setAiKeyInput(event.target.value)} />
+                <Button type="button" className="min-h-11 shrink-0" disabled={!aiKeyInput.trim() || aiKeyBusy} onClick={() => void handleSaveAiKey()}>{aiKeyBusy ? chatText(settings.uiLocale, 'keyChecking') : chatText(settings.uiLocale, 'saveKey')}</Button>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <Button type="button" variant="outline" size="sm" className="min-h-9" disabled={!aiKeyStored || aiKeyBusy} onClick={() => void handleTestAiKey()}>{chatText(settings.uiLocale, 'keyCheck')}</Button>
+                <Button type="button" variant="ghost" size="sm" className="min-h-9" disabled={!aiKeyStored || aiKeyBusy} onClick={() => void handleRemoveAiKey()}>{chatText(settings.uiLocale, 'keyRemove')}</Button>
+              </div>
+              <label className="flex min-h-11 items-center gap-2 text-xs text-muted-foreground"><input type="checkbox" className="size-4 accent-primary" checked={webKeyOptIn} onChange={event => setWebKeyOptIn(event.target.checked)} />{chatText(settings.uiLocale, 'webOptIn')}</label>
+              <p className="text-xs leading-relaxed text-muted-foreground">{chatText(settings.uiLocale, 'webKeyHelp')}</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
       {/* Danger Zone — destructive actions, clearly separated */}
       <div className="mt-8 rounded-2xl border border-destructive/20 bg-destructive/5 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div className="flex items-center gap-3 min-w-0">
@@ -659,33 +1272,32 @@ export default function SettingsView() {
             <AlertTriangle className="h-4 w-4 text-destructive" />
           </div>
           <div className="min-w-0">
-            <p className="font-medium text-sm text-destructive">Clear All Data</p>
-            <p className="text-xs text-muted-foreground mt-0.5">This action cannot be undone.</p>
+            <p className="font-medium text-sm text-destructive">{t('settings.clearAllData')}</p>
+            <p className="text-xs text-muted-foreground mt-0.5">{t('settings.clearAllDesc')}</p>
           </div>
         </div>
         <Dialog>
           <DialogTrigger asChild>
             <Button variant="destructive" className="gap-2 h-11 w-full sm:w-auto shrink-0">
               <Trash2 className="h-4 w-4" />
-              Clear All Data
+              {t('settings.clearAllData')}
             </Button>
           </DialogTrigger>
           <DialogContent>
             <DialogHeader>
               <DialogTitle className="flex items-center gap-2 text-xl font-semibold tracking-tight-apple text-destructive">
                 <AlertTriangle className="h-5 w-5" />
-                Danger Zone
+                {t('settings.dangerZone')}
               </DialogTitle>
               <DialogDescription className="text-base">
-                This action cannot be undone. This will permanently delete all your texts, 
-                vocabulary annotations, and custom settings.
+                {t('settings.dangerBody')}
               </DialogDescription>
             </DialogHeader>
             <DialogFooter className="gap-2 sm:gap-0">
               <DialogClose asChild>
-                <Button variant="outline">Cancel</Button>
+                <Button variant="outline">{t('common.cancel')}</Button>
               </DialogClose>
-              <Button variant="destructive" onClick={handleClearAllData}>Delete Everything</Button>
+              <Button variant="destructive" onClick={handleClearAllData}>{t('settings.deleteEverything')}</Button>
             </DialogFooter>
           </DialogContent>
         </Dialog>
@@ -697,20 +1309,17 @@ export default function SettingsView() {
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2 text-xl font-semibold tracking-tight-apple">
               <Cloud className="h-5 w-5 text-primary" />
-              Sync with {cloudConfirm?.name}?
+              {t('settings.syncWith', { name: cloudConfirm?.name })}
             </DialogTitle>
             <DialogDescription className="text-base">
-              Your Briklet data will live in{' '}
-              <span className="font-mono text-xs text-foreground">{cloudConfirm?.name}/Briklet</span>.
-              {' '}If a Briklet folder already exists there (from another computer), this device
-              will use that data instead.
+              {t('settings.syncBody', { path: `${cloudConfirm?.name}/Briklet` })}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter className="gap-2 sm:gap-0">
-            <Button variant="outline" onClick={() => setCloudConfirm(null)}>Cancel</Button>
+            <Button variant="outline" onClick={() => setCloudConfirm(null)}>{t('common.cancel')}</Button>
             <Button className="gap-2" onClick={confirmCloudSync} disabled={switchingToRoot !== null}>
               <Cloud className="h-4 w-4" />
-              {switchingToRoot === cloudConfirm?.name ? 'Setting up…' : 'Use this folder'}
+              {switchingToRoot === cloudConfirm?.name ? t('settings.settingUp') : t('settings.useThisFolder')}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -720,48 +1329,48 @@ export default function SettingsView() {
       <Dialog open={isAddLangOpen} onOpenChange={setIsAddLangOpen}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle className="text-xl font-semibold tracking-tight-apple">Add New Language</DialogTitle>
-            <DialogDescription className="text-base">Add a language to your learning list.</DialogDescription>
+            <DialogTitle className="text-xl font-semibold tracking-tight-apple">{t('settings.addLanguageTitle')}</DialogTitle>
+            <DialogDescription className="text-base">{t('settings.addLanguageDesc')}</DialogDescription>
           </DialogHeader>
           <div className="grid gap-4 py-4">
             <div className="grid gap-2">
-              <Label htmlFor="langName" className="text-base font-medium">Language Name</Label>
+              <Label htmlFor="langName" className="text-base font-medium">{t('settings.languageName')}</Label>
               <Input 
                 id="langName" 
-                placeholder="e.g., Italian" 
+                placeholder={t('settings.languageNamePlaceholder')}
                 value={newLang.name}
                 onChange={(e) => setNewLang({...newLang, name: e.target.value})}
               />
             </div>
             <div className="grid gap-2">
-              <Label htmlFor="langCode" className="text-base font-medium">Language Code (Optional)</Label>
+              <Label htmlFor="langCode" className="text-base font-medium">{t('settings.languageCode')}</Label>
               <Input 
                 id="langCode" 
-                placeholder="e.g., it, fa, ua" 
+                placeholder={t('settings.languageCodePlaceholder')}
                 value={newLang.code}
                 onChange={(e) => setNewLang({...newLang, code: e.target.value})}
               />
-              <p className="text-xs text-muted-foreground">Short form used to tag words (e.g. {'{word}_it'}). Leave empty to derive from the name.</p>
+              <p className="text-xs text-muted-foreground">{t('settings.languageCodeHelp')}</p>
               {addDuplicate && (
                 <p className="text-xs text-destructive">
-                  Already in use by “{addDuplicate.name}” — pick a different code.
+                  {t('settings.duplicateCode', { name: addDuplicate.name })}
                 </p>
               )}
             </div>
             <div className="grid gap-2">
-              <Label htmlFor="langUrl" className="text-base font-medium">Dictionary URL Template (Optional)</Label>
+              <Label htmlFor="langUrl" className="text-base font-medium">{t('settings.dictionaryUrl')}</Label>
               <Input 
                 id="langUrl" 
-                placeholder="https://example.com/search?q={word}" 
+                placeholder={t('settings.dictionaryUrlPlaceholder')}
                 value={newLang.url}
                 onChange={(e) => setNewLang({...newLang, url: e.target.value})}
               />
-              <p className="text-xs text-muted-foreground">Use {'{word}'} as a placeholder for the word.</p>
+              <p className="text-xs text-muted-foreground">{t('settings.dictionaryUrlHelp')}</p>
             </div>
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setIsAddLangOpen(false)}>Cancel</Button>
-            <Button onClick={handleAddLanguage} disabled={!newLang.name.trim() || !!addDuplicate}>Add</Button>
+            <Button variant="outline" onClick={() => setIsAddLangOpen(false)}>{t('common.cancel')}</Button>
+            <Button onClick={handleAddLanguage} disabled={!newLang.name.trim() || !!addDuplicate}>{t('common.add')}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -775,50 +1384,50 @@ export default function SettingsView() {
       >
         <DialogContent>
           <DialogHeader>
-            <DialogTitle className="text-xl font-semibold tracking-tight-apple">Edit Language</DialogTitle>
+            <DialogTitle className="text-xl font-semibold tracking-tight-apple">{t('settings.editLanguageTitle')}</DialogTitle>
             <DialogDescription className="text-base">
-              Change its name, short code, or dictionary link. Changing the code retags every word in this language.
+              {t('settings.editLanguageDesc')}
             </DialogDescription>
           </DialogHeader>
           <div className="grid gap-4 py-4">
             <div className="grid gap-2">
-              <Label htmlFor="editLangName" className="text-base font-medium">Language Name</Label>
+              <Label htmlFor="editLangName" className="text-base font-medium">{t('settings.languageName')}</Label>
               <Input
                 id="editLangName"
-                placeholder="e.g., Italian"
+                placeholder={t('settings.languageNamePlaceholder')}
                 value={editForm.name}
                 onChange={(e) => setEditForm({ ...editForm, name: e.target.value })}
               />
             </div>
             <div className="grid gap-2">
-              <Label htmlFor="editLangCode" className="text-base font-medium">Language Code</Label>
+              <Label htmlFor="editLangCode" className="text-base font-medium">{t('settings.languageCode')}</Label>
               <Input
                 id="editLangCode"
-                placeholder="e.g., it, fa, ua"
+                placeholder={t('settings.languageCodePlaceholder')}
                 value={editForm.code}
                 onChange={(e) => setEditForm({ ...editForm, code: e.target.value })}
               />
-              <p className="text-xs text-muted-foreground">Short form used to tag words (e.g. {'{word}_it'}). Leave empty to derive from the name.</p>
+              <p className="text-xs text-muted-foreground">{t('settings.languageCodeHelp')}</p>
               {editDuplicate && (
                 <p className="text-xs text-destructive">
-                  Already in use by “{editDuplicate.name}” — pick a different code.
+                  {t('settings.duplicateCode', { name: editDuplicate.name })}
                 </p>
               )}
             </div>
             <div className="grid gap-2">
-              <Label htmlFor="editLangUrl" className="text-base font-medium">Dictionary URL Template (Optional)</Label>
+              <Label htmlFor="editLangUrl" className="text-base font-medium">{t('settings.dictionaryUrl')}</Label>
               <Input
                 id="editLangUrl"
-                placeholder="https://example.com/search?q={word}"
+                placeholder={t('settings.dictionaryUrlPlaceholder')}
                 value={editForm.url}
                 onChange={(e) => setEditForm({ ...editForm, url: e.target.value })}
               />
-              <p className="text-xs text-muted-foreground">Use {'{word}'} as a placeholder for the word.</p>
+              <p className="text-xs text-muted-foreground">{t('settings.dictionaryUrlHelp')}</p>
             </div>
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setLangToEdit(null)}>Cancel</Button>
-            <Button onClick={handleEditLanguage} disabled={!editForm.name.trim() || !!editDuplicate}>Save</Button>
+            <Button variant="outline" onClick={() => setLangToEdit(null)}>{t('common.cancel')}</Button>
+            <Button onClick={handleEditLanguage} disabled={!editForm.name.trim() || !!editDuplicate}>{t('common.save')}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -833,31 +1442,31 @@ export default function SettingsView() {
         <DialogContent className="sm:max-w-[420px]">
           <DialogHeader>
             <DialogTitle className="text-2xl font-semibold tracking-tight-apple text-destructive">
-              Delete {langToDelete?.name}?
+              {t('settings.deleteLanguageTitle', { name: langToDelete?.name })}
             </DialogTitle>
             <DialogDescription className="text-base">
               {langTextCount > 0 || langWordCount > 0
-                ? `This will permanently delete everything in ${langToDelete?.name}:`
-                : `The ${langToDelete?.name} language will be removed from your list.`}
+                ? t('settings.deleteLanguageBody', { name: langToDelete?.name })
+                : t('settings.deleteLanguageBodyEmpty', { name: langToDelete?.name })}
             </DialogDescription>
           </DialogHeader>
           {(langTextCount > 0 || langWordCount > 0) && (
             <ul className="text-sm text-muted-foreground space-y-1 pl-1">
               {langTextCount > 0 && (
-                <li>• {langTextCount} text{langTextCount === 1 ? '' : 's'}</li>
+                <li>• {t('settings.textCount', { count: langTextCount })}</li>
               )}
               {langWordCount > 0 && (
-                <li>• {langWordCount} word annotation{langWordCount === 1 ? '' : 's'}</li>
+                <li>• {t('settings.wordCount', { count: langWordCount })}</li>
               )}
             </ul>
           )}
           <DialogFooter>
             <Button variant="outline" autoFocus onClick={() => setLangToDelete(null)}>
-              Cancel
+              {t('common.cancel')}
             </Button>
             <Button variant="destructive" className="gap-2" onClick={confirmDeleteLanguage}>
               <Trash2 className="h-4 w-4" />
-              Delete Language
+              {t('settings.deleteLanguageButton')}
             </Button>
           </DialogFooter>
         </DialogContent>

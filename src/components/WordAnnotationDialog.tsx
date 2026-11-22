@@ -1,5 +1,6 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import type { FormEvent } from 'react';
+import { useTranslation } from 'react-i18next';
 import { Button } from './ui/button';
 import {
   Dialog,
@@ -23,8 +24,15 @@ import {
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { cn } from '../lib/utils';
+import { openExternalUrl } from '../lib/storage';
+import { statusLabelKey } from '../lib/status';
 import AnnotationImage from './AnnotationImage';
 import ParentWordPicker from './ParentWordPicker';
+import { useApp } from '../context/AppContext';
+import { translateWord } from '../lib/ai/aiClient';
+import { getAiKey } from '../lib/ai/secureKey';
+import { chatText } from '../locales/chat';
+import { resolveTranslationTarget } from '../lib/ai/translation';
 import type { LanguageConfig, LearningStatus, WordAnnotation, TextContent } from '../types';
 
 /** Extract a sentence/snippet around the word from the text content. */
@@ -73,6 +81,8 @@ interface WordAnnotationDialogProps {
   sourceTextId?: string;
   /** All texts, used to extract usage context from the source text. */
   texts?: TextContent[];
+  /** Open already translating the word (the 'ai-translate' double-tap action). */
+  autoTranslateOnOpen?: boolean;
 }
 
 interface EditingState {
@@ -97,12 +107,12 @@ const emptyState = (): EditingState => ({
 
 /** Learning status options in display order. 'new' stays the not-yet-seen
     default — it is not offered as a category here. */
-const STATUS_OPTIONS: { status: LearningStatus; label: string; icon: LucideIcon }[] = [
-  { status: 'learning-1', label: 'Familiar', icon: Circle },
-  { status: 'learning-2', label: 'Learning', icon: CircleDot },
-  { status: 'learning-3', label: 'Solid', icon: Star },
-  { status: 'known', label: 'Known', icon: CheckCircle2 },
-  { status: 'ignore', label: 'Ignore', icon: EyeOff },
+const STATUS_OPTIONS: { status: LearningStatus; icon: LucideIcon }[] = [
+  { status: 'learning-1', icon: Circle },
+  { status: 'learning-2', icon: CircleDot },
+  { status: 'learning-3', icon: Star },
+  { status: 'known', icon: CheckCircle2 },
+  { status: 'ignore', icon: EyeOff },
 ];
 
 /** Selected-state styling per status — the canonical ladder, identical hue
@@ -130,10 +140,74 @@ export default function WordAnnotationDialog({
   onSave,
   contextLabel,
   sourceTextId,
+  texts,
+  autoTranslateOnOpen = false,
 }: WordAnnotationDialogProps) {
+  const { t } = useTranslation();
   const [editing, setEditing] = useState<EditingState>(emptyState);
   const [moreOpen, setMoreOpen] = useState(false);
   const [tagInput, setTagInput] = useState('');
+
+  const { settings, languages } = useApp();
+
+  // Autotranslation: optional AI assist for the translation field. Runs only
+  // through the aiClient policy gates; never overwrites a manual edit while it
+  // is in flight; cancelled when the dialog closes or a different word opens.
+  const [aiTranslating, setAiTranslating] = useState(false);
+  const [aiFailed, setAiFailed] = useState(false);
+  const translateCancelRef = useRef<AbortController | null>(null);
+  const preTranslateRef = useRef<{ word: string | null; translation: string }>({ word: null, translation: '' });
+  // The auto-triggered translation can run before React has re-rendered with
+  // the new word's populated state; read the live editing state from a ref so
+  // it never compares against the previous word's values.
+  const editingRef = useRef(editing);
+  editingRef.current = editing;
+
+  const handleAutotranslate = async () => {
+    if (!word || aiTranslating) return;
+    setAiFailed(false);
+    translateCancelRef.current?.abort();
+    const controller = new AbortController();
+    translateCancelRef.current = controller;
+    const requestedWord = word;
+    preTranslateRef.current = { word: requestedWord, translation: editingRef.current.translation };
+    setAiTranslating(true);
+    try {
+      const aiKey = await getAiKey(settings.ai.provider);
+      const translation = await translateWord(
+        requestedWord,
+        language || 'en',
+        resolveTranslationTarget(settings.ai.translationTarget, settings.homeLanguage, languages),
+        { settings: settings.ai, apiKey: aiKey, signal: controller.signal },
+        editingRef.current.usageContext.trim(),
+      );
+      if (controller.signal.aborted) return;
+      // Settle into the field only when it is still the same word and the
+      // user has not typed a translation meanwhile.
+      setEditing(prev => {
+        const before = preTranslateRef.current;
+        const untouched = before.word === requestedWord && prev.translation.trim() === before.translation.trim();
+        return untouched ? { ...prev, translation } : prev;
+      });
+    } catch (error) {
+      if (!controller.signal.aborted) setAiFailed(true);
+    } finally {
+      if (translateCancelRef.current === controller) {
+        translateCancelRef.current = null;
+        setAiTranslating(false);
+      }
+    }
+  };
+
+  // Per open/word lifecycle: fresh state, and cancel a superseded request.
+  useEffect(() => {
+    if (!open) return;
+    setAiFailed(false);
+    return () => {
+      translateCancelRef.current?.abort();
+      translateCancelRef.current = null;
+    };
+  }, [open, word]);
 
   // Populate from the existing annotation whenever a (new) word is opened.
   useEffect(() => {
@@ -159,6 +233,18 @@ export default function WordAnnotationDialog({
     setTagInput('');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, word, language]);
+
+  // 'ai-translate' double-tap: translate as soon as the dialog has populated,
+  // but never overwrite an existing translation. Deferred by a tick so the
+  // populate effect above has committed the new word's state.
+  useEffect(() => {
+    if (!open || !word || !autoTranslateOnOpen) return;
+    const existing = vocabulary[`${word.toLowerCase()}_${language}`];
+    if (existing?.translation?.trim()) return;
+    const id = window.setTimeout(() => { void handleAutotranslate(); }, 0);
+    return () => window.clearTimeout(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, word, language, autoTranslateOnOpen]);
 
   // Auto-fill translation and status from parent word when it changes.
   useEffect(() => {
@@ -222,7 +308,7 @@ export default function WordAnnotationDialog({
   const openDictionary = () => {
     if (langConfig?.dictionaryUrlTemplate && word) {
       const url = langConfig.dictionaryUrlTemplate.replace('{word}', encodeURIComponent(word.toLowerCase()));
-      window.open(url, '_blank');
+      openExternalUrl(url);
     }
   };
 
@@ -313,7 +399,7 @@ export default function WordAnnotationDialog({
                 onClick={openDictionary}
               >
                 <ExternalLink className="h-3 w-3" />
-                Dictionary
+                {t('common.dictionary')}
               </Button>
             )}
           </div>
@@ -323,23 +409,43 @@ export default function WordAnnotationDialog({
             {/* Translation — first, strongest input */}
             <div className="grid gap-2">
               <Label htmlFor="translation" className="text-sm font-semibold text-foreground">
-                Translation
+                {t('dialogs.translation')}
               </Label>
               <Input
                 id="translation"
-                placeholder="Enter translation..."
+                placeholder={t('dialogs.translationPlaceholder')}
                 value={editing.translation}
                 onChange={(e) => setEditing({ ...editing, translation: e.target.value })}
                 autoFocus
                 className="h-12 px-3.5 text-base shadow-sm"
               />
+              {settings.ai.enabled && (
+                <div className="flex items-center gap-3">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className="min-h-11"
+                    onClick={handleAutotranslate}
+                    disabled={aiTranslating || !word}
+                  >
+                    {aiTranslating
+                      ? chatText(settings.uiLocale, 'translating')
+                      : chatText(settings.uiLocale, 'autotranslate')}
+                  </Button>
+                  {aiFailed && (
+                    <span role="status" className="text-xs text-muted-foreground">
+                      {chatText(settings.uiLocale, 'translationFailed')}
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Learning status — single-choice segmented control */}
             <div className="grid gap-2">
-              <Label className="text-sm font-semibold text-foreground">Learning status</Label>
+              <Label className="text-sm font-semibold text-foreground">{t('dialogs.learningStatus')}</Label>
               <div className="grid grid-cols-6 gap-2 sm:grid-cols-5">
-                {STATUS_OPTIONS.map(({ status, label, icon: Icon }, i) => {
+                {STATUS_OPTIONS.map(({ status, icon: Icon }, i) => {
                   const selected = editing.status === status;
                   return (
                     <button
@@ -357,7 +463,7 @@ export default function WordAnnotationDialog({
                       )}
                     >
                       <Icon className="h-3.5 w-3.5 shrink-0" />
-                      <span className="truncate">{label}</span>
+                      <span className="truncate">{t(`common.status.${statusLabelKey[status]}`)}</span>
                     </button>
                   );
                 })}
@@ -374,10 +480,10 @@ export default function WordAnnotationDialog({
               >
                 <span className="min-w-0">
                   <span className="block text-sm font-semibold tracking-tight-apple">
-                    More details <span className="font-normal text-muted-foreground">(optional)</span>
+                    {t('dialogs.moreDetails')} <span className="font-normal text-muted-foreground">({t('common.optional').toLowerCase()})</span>
                   </span>
                   <span className="block text-xs text-muted-foreground">
-                    Definition, parent word, image, tags, usage context
+                    {t('dialogs.moreDetailsHint')}
                   </span>
                 </span>
                 <ChevronDown
@@ -390,11 +496,11 @@ export default function WordAnnotationDialog({
                   {/* Definition — multiline, full width */}
                   <div className="grid gap-2">
                     <Label htmlFor="definition" className="text-sm font-semibold text-foreground">
-                      Definition
+                      {t('dialogs.definition')}
                     </Label>
                     <Textarea
                       id="definition"
-                      placeholder="Optional definition or usage notes..."
+                      placeholder={t('dialogs.definitionPlaceholder')}
                       value={editing.definition}
                       onChange={(e) => setEditing({ ...editing, definition: e.target.value })}
                     />
@@ -407,7 +513,7 @@ export default function WordAnnotationDialog({
                   <div className="grid items-start gap-4 sm:grid-cols-2">
                     <div className="grid gap-2">
                       <Label className="text-sm font-semibold text-foreground">
-                        Parent word
+                        {t('dialogs.parentWord')}
                       </Label>
                       <ParentWordPicker
                         value={editing.parentWord}
@@ -419,18 +525,18 @@ export default function WordAnnotationDialog({
                       {parentState && (
                         <p className={cn("text-xs", parentState === 'new' ? "text-primary" : "text-muted-foreground")}>
                           {parentState === 'new'
-                            ? "Not in your dictionary yet — it will be added and linked when you save"
-                            : "Linked to an existing dictionary entry"}
+                            ? t('dialogs.parentNotLinked')
+                            : t('dialogs.parentLinked')}
                         </p>
                       )}
                       <p className="text-xs text-muted-foreground">
-                        Link this word to its original form (e.g. "hatte" → "haben")
+                        {t('dialogs.parentHelp')}
                       </p>
                     </div>
 
                     <div className="grid gap-2">
                       <Label htmlFor="imageUrl" className="text-sm font-semibold text-foreground">
-                        Image URL
+                        {t('dialogs.imageUrl')}
                       </Label>
                       <Input
                         id="imageUrl"
@@ -450,7 +556,7 @@ export default function WordAnnotationDialog({
                   {/* Tags — chips, Enter or comma adds, X removes */}
                   <div className="grid gap-2">
                     <Label htmlFor="tags" className="text-sm font-semibold text-foreground">
-                      Tags
+                      {t('dialogs.tags')}
                     </Label>
                     {editing.tags.length > 0 && (
                       <div className="flex flex-wrap gap-1.5">
@@ -462,7 +568,7 @@ export default function WordAnnotationDialog({
                             {tag}
                             <button
                               type="button"
-                              aria-label={`Remove tag ${tag}`}
+                              aria-label={t('dialogs.removeTagAria', { tag })}
                               onClick={() => setEditing(prev => ({ ...prev, tags: prev.tags.filter(t => t !== tag) }))}
                               className="rounded-full p-0.5 text-muted-foreground transition-colors hover:bg-muted-foreground/15 hover:text-foreground"
                             >
@@ -474,7 +580,7 @@ export default function WordAnnotationDialog({
                     )}
                     <Input
                       id="tags"
-                      placeholder="Add tags..."
+                      placeholder={t('dialogs.tagsPlaceholder')}
                       value={tagInput}
                       onChange={(e) => {
                         const v = e.target.value;
@@ -498,23 +604,23 @@ export default function WordAnnotationDialog({
                         }
                       }}
                     />
-<p className="text-xs text-muted-foreground">Press Enter or comma to add tags</p>
+<p className="text-xs text-muted-foreground">{t('dialogs.tagsHelp')}</p>
                    </div>
 
                    {/* Usage context — where/how the word was used */}
                    <div className="grid gap-2">
                      <Label htmlFor="usageContext" className="text-sm font-semibold text-foreground">
-                       Usage context
+                       {t('dialogs.usageContext')}
                      </Label>
                      <Textarea
                        id="usageContext"
-                       placeholder="Sentence or note about how this word was used..."
+                       placeholder={t('dialogs.usageContextPlaceholder')}
                        value={editing.usageContext}
                        onChange={(e) => setEditing({ ...editing, usageContext: e.target.value })}
                        rows={2}
                      />
                      <p className="text-xs text-muted-foreground">
-                       Optional: add a sentence or note about where you encountered this word
+                       {t('dialogs.usageContextHelp')}
                      </p>
                    </div>
                  </div>
@@ -530,7 +636,7 @@ export default function WordAnnotationDialog({
               onClick={() => onOpenChange(false)}
               className="h-11 flex-1 sm:flex-none sm:px-6"
             >
-              Cancel
+              {t('common.cancel')}
             </Button>
             <Button
               type="submit"
@@ -538,7 +644,7 @@ export default function WordAnnotationDialog({
               className="h-11 flex-[1.8] gap-2 sm:flex-none sm:px-6"
             >
               <Check className="h-4 w-4" />
-              Save Annotation
+              {t('dialogs.saveAnnotation')}
             </Button>
           </div>
         </form>

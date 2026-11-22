@@ -1,10 +1,17 @@
 import React, { createContext, useContext, useEffect, useRef, useState, useCallback } from 'react';
 import { v4 as uuidv4 } from 'uuid';
-import { AppState, TextContent, WordAnnotation, LanguageConfig, AppSettings, BookChapter, ViewPreferences } from '../types';
+import { AppState, TextContent, WordAnnotation, LanguageConfig, AppSettings, BookChapter, ViewPreferences, GamificationState } from '../types';
 import { defaultViewPreferences, normalizeViewPreferences } from '../lib/preferences';
 import { chunkChapters, chunkPlainText, MAX_CHAPTER_CHARS } from '../lib/books';
 import { loadState, saveState } from '../lib/storage';
-import { CURRENT_SCHEMA_VERSION, migrateState } from '../lib/migrations';
+import { CURRENT_SCHEMA_VERSION, DEFAULT_AI_SETTINGS, migrateState, normalizeAiSettings } from '../lib/migrations';
+import {
+  applyActivity,
+  createDefaultGamification,
+  diffGamificationNotifications,
+  emitGamificationNotifications,
+  resetGoalsIfNeeded,
+} from '../lib/gamification';
 import { applySaveWord, applyDeleteWord } from '../lib/vocab';
 import { applyUpdateLanguage, deriveLanguageId, LanguageChanges } from '../lib/languages';
 import { sampleTexts } from '../lib/sampleTexts';
@@ -13,7 +20,10 @@ interface AppContextType extends AppState {
   addText: (text: Omit<TextContent, 'id' | 'createdAt' | 'updatedAt'>) => void;
   updateText: (id: string, text: Partial<TextContent>) => void;
   deleteText: (id: string, options?: { cascadeVocab?: boolean }) => void;
-  saveWord: (word: string, language: string, annotation: Partial<WordAnnotation>) => void;
+  /** Save a word annotation. `options.trackActivity: false` updates the entry
+      WITHOUT gamification (used by Review, where the SRS/status write is a
+      system update rather than a user annotation). */
+  saveWord: (word: string, language: string, annotation: Partial<WordAnnotation>, options?: { trackActivity?: boolean }) => void;
   deleteWord: (word: string, language: string) => void;
   updateSettings: (settings: Partial<AppSettings>) => void;
   /** Persist a per-screen list filter selection (Library language, completion,
@@ -23,9 +33,17 @@ interface AppContextType extends AppState {
   addLanguage: (name: string, dictionaryUrlTemplate?: string, code?: string) => void;
   updateLanguage: (id: string, changes: LanguageChanges) => void;
   deleteLanguage: (id: string) => void;
+  /** Apply a pure transformation to the gamification state (used by every
+      activity hook and by the Settings gamification panel). */
+  updateGamification: (updater: (prev: GamificationState) => GamificationState) => void;
   importState: (state: AppState) => void;
   resetData: () => void;
   flushNow: () => Promise<void>;
+  /** Persisted "home base" language — used as the default for new texts,
+      new vocabulary entries and new reading sessions. Stored in settings so
+      it survives restarts and is independent of per-screen list filters. */
+  homeLanguage: string;
+  setHomeLanguage: (id: string) => void;
 }
 
 const defaultLanguages: LanguageConfig[] = [
@@ -40,6 +58,8 @@ const defaultLanguages: LanguageConfig[] = [
 ];
 
 const defaultSettings: AppSettings = {
+  uiLocale: 'en',
+  ai: DEFAULT_AI_SETTINGS,
   fontSize: 18,
   lineHeight: 1.6,
   useBookFont: true,
@@ -76,6 +96,7 @@ const createDefaultState = (): AppState => ({
   settings: defaultSettings,
   preferences: defaultViewPreferences,
   readingProgress: {},
+  gamification: createDefaultGamification(),
 });
 
 /**
@@ -85,6 +106,8 @@ const createDefaultState = (): AppState => ({
  * novel as one giant token stream), and default missing fields.
  */
 const normalizeState = (raw: AppState): AppState => {
+  const defaultGamification = createDefaultGamification();
+  const gamification = raw.gamification ?? defaultGamification;
   const texts = Array.isArray(raw.texts)
     ? raw.texts.map((t: TextContent) => {
         if (Array.isArray(t.chapters) && t.chapters.length > 0) {
@@ -113,9 +136,21 @@ const normalizeState = (raw: AppState): AppState => {
     ...raw,
     texts,
     readingProgress: raw.readingProgress ?? {},
+    gamification: {
+      ...defaultGamification,
+      ...gamification,
+      streak: {
+        ...defaultGamification.streak,
+        ...gamification.streak,
+        freezeAvailable: gamification.streak?.freezeAvailable ?? false,
+      },
+      settings: { ...defaultGamification.settings, ...gamification.settings },
+    },
     // Merge so older saved states (missing newer settings) still get defaults
     // instead of silently falling back to falsy/undefined.
-    settings: { ...defaultSettings, ...raw.settings },
+    // Backup import and boot normalization go through the same AI rule as the
+    // v8 migration: a v7 backup with homeLanguage gets that target, not 'en'.
+    settings: { ...defaultSettings, ...raw.settings, ai: normalizeAiSettings(raw.settings.ai, raw.settings.homeLanguage) },
     preferences: normalizeViewPreferences(raw.preferences),
   };
 };
@@ -288,11 +323,48 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }));
   };
 
-  const saveWord = (word: string, language: string, annotation: Partial<WordAnnotation>) => {
-    setState(prev => ({
-      ...prev,
-      vocabulary: applySaveWord(prev.vocabulary, word, language, annotation),
-    }));
+  /** Single funnel for every gamification write: computes the next snapshot,
+      commits it, then emits milestone notifications for the toast layer. */
+  const updateGamification = useCallback((updater: (prev: GamificationState) => GamificationState) => {
+    const prev = stateRef.current;
+    const nextGamification = updater(prev.gamification);
+    if (nextGamification === prev.gamification) return;
+    const next = { ...prev, gamification: nextGamification };
+    // Keep the ref current so back-to-back calls in one tick see each other.
+    stateRef.current = next;
+    setState(next);
+    emitGamificationNotifications(diffGamificationNotifications(prev.gamification, nextGamification));
+  }, []);
+
+  const saveWord = (word: string, language: string, annotation: Partial<WordAnnotation>, options?: { trackActivity?: boolean }) => {
+    const prev = stateRef.current;
+    const key = `${word.toLowerCase()}_${language}`;
+    const isNew = !prev.vocabulary[key];
+    const nextVocabulary = applySaveWord(prev.vocabulary, word, language, annotation);
+
+    // A new word earns more XP and counts toward the "words learned" goal; an
+    // edit to an existing word is an annotation. Achievement checks see the
+    // NEXT vocabulary so "first word" / count milestones unlock immediately.
+    const appContext = { vocabulary: nextVocabulary, texts: prev.texts };
+    const nextGamification = options?.trackActivity === false
+      ? prev.gamification
+      : applyActivity(prev.gamification, appContext, isNew
+        ? {
+            xp: { amount: 5, source: 'add_word', description: 'gamification.xp.addWord' },
+            goal: { type: 'words_learned', increment: 1 },
+            streak: 'add_word',
+          }
+        : {
+            xp: { amount: 3, source: 'annotate', description: 'gamification.xp.annotate' },
+            streak: 'annotate',
+          });
+
+    const next = { ...prev, vocabulary: nextVocabulary, gamification: nextGamification };
+    stateRef.current = next;
+    setState(next);
+    if (nextGamification !== prev.gamification) {
+      emitGamificationNotifications(diffGamificationNotifications(prev.gamification, nextGamification));
+    }
   };
 
   const deleteWord = (word: string, language: string) => {
@@ -344,7 +416,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       // Duplicate-code guard (the dialog warns first; this is the safety net).
       if (prev.languages.some(l => l.id === id)) return prev;
       const newLang: LanguageConfig = { id, name, dictionaryUrlTemplate };
-      return { ...prev, languages: [...prev.languages, newLang] };
+      // If this is the first time a language is added and no home language
+      // has ever been chosen, default to it so new texts start in a real
+      // language instead of the fallback 'en'.
+      const nextHome = !prev.settings.homeLanguage && prev.languages.length === 0
+        ? id
+        : prev.settings.homeLanguage;
+      return { ...prev, languages: [...prev.languages, newLang], settings: { ...prev.settings, homeLanguage: nextHome } };
     });
   };
 
@@ -353,22 +431,45 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       // Renaming the code re-keys the vocabulary + re-tags texts atomically;
       // returns null on collision (safety net — the dialog warns first).
       const next = applyUpdateLanguage(prev.languages, prev.texts, prev.vocabulary, id, changes);
-      return next ? { ...prev, ...next } : prev;
+      if (!next) return prev;
+      // A code rename re-keys the language under a NEW id. If that language was
+      // the "home base", move the pointer along with it — otherwise the stored
+      // homeLanguage would dangle on an id that no longer exists, which left
+      // the Settings switch showing a raw code (e.g. "de") and new entries
+      // defaulting to a dead language. Mirrors applyUpdateLanguage's id logic.
+      const existing = prev.languages.find(l => l.id === id);
+      const newId = changes.code === undefined
+        ? id
+        : deriveLanguageId(changes.name.trim() || existing?.name || id, changes.code);
+      const nextHome = prev.settings.homeLanguage === id ? newId : prev.settings.homeLanguage;
+      return { ...prev, ...next, settings: { ...prev.settings, homeLanguage: nextHome } };
     });
   };
 
   const deleteLanguage = (id: string) => {
-    setState(prev => ({
-      ...prev,
-      languages: prev.languages.filter(l => l.id !== id),
+    setState(prev => {
+      const nextLanguages = prev.languages.filter(l => l.id !== id);
       // Cascade: texts and word annotations in that language become unusable without the language
-      texts: prev.texts.filter(t => t.language !== id),
-      vocabulary: Object.fromEntries(
+      const nextTexts = prev.texts.filter(t => t.language !== id);
+      const nextVocab = Object.fromEntries(
         Object.entries<WordAnnotation>(prev.vocabulary).filter(
           ([, v]) => v.language !== id,
         ),
-      ),
-    }));
+      );
+      // Keep homeLanguage healthy: if the deleted language was the home base,
+      // fall back to the first remaining configured language (or 'en' as a
+      // last-resort sentinel that still exists in the default set).
+      const nextHome = prev.settings.homeLanguage && nextLanguages.some(l => l.id === prev.settings.homeLanguage)
+        ? prev.settings.homeLanguage
+        : nextLanguages[0]?.id ?? 'en';
+      return {
+        ...prev,
+        languages: nextLanguages,
+        texts: nextTexts,
+        vocabulary: nextVocab,
+        settings: { ...prev.settings, homeLanguage: nextHome },
+      };
+    });
   };
 
   const importState = (state: AppState) => {
@@ -384,6 +485,36 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const resetData = () => {
     setState(createDefaultState());
   };
+
+  // Roll the daily (local midnight) and weekly (Monday) goals over on app
+  // start — the state may have been left open across a boundary. Gated on
+  // hydration so it never races the IndexedDB/backup load.
+  useEffect(() => {
+    if (!hydrated) return;
+    const refresh = () => {
+      const prev = stateRef.current;
+      const nextGamification = resetGoalsIfNeeded(prev.gamification);
+      if (nextGamification.goals.daily === prev.gamification.goals.daily &&
+          nextGamification.goals.weekly === prev.gamification.goals.weekly) return;
+      const next = { ...prev, gamification: nextGamification };
+      stateRef.current = next;
+      setState(next);
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 60_000);
+    document.addEventListener('visibilitychange', refresh);
+    return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', refresh); };
+  }, [hydrated]);
+
+  const { settings, languages } = state;
+
+  // The stored home language can outlive its target (renamed code or an id
+  // that no longer exists in an imported/legacy state). Validate it here so no
+  // consumer ever sees a dead id — the switch, new texts, and new vocabulary
+  // entries all fall back to the first configured language instead.
+  const homeLanguage = settings.homeLanguage && languages.some(l => l.id === settings.homeLanguage)
+    ? settings.homeLanguage
+    : languages[0]?.id ?? 'en';
 
   return (
     <AppContext.Provider value={{
@@ -402,6 +533,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       importState,
       resetData,
       flushNow,
+      updateGamification,
+      homeLanguage,
+      setHomeLanguage: (id: string) => {
+        setState(prev => ({
+          ...prev,
+          settings: { ...prev.settings, homeLanguage: id },
+        }));
+      },
     }}>
       {children}
     </AppContext.Provider>

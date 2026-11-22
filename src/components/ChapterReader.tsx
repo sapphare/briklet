@@ -1,4 +1,5 @@
 import React, { useMemo, useRef, useState, useEffect, useLayoutEffect, useCallback } from 'react';
+import { useTranslation } from 'react-i18next';
 import { AnimatePresence } from 'motion/react';
 import { ChevronLeft, ChevronRight, List, Search } from 'lucide-react';
 import { Button } from './ui/button';
@@ -6,13 +7,14 @@ import { Popover, PopoverContent, PopoverTrigger } from './ui/popover';
 import { ScrollArea } from './ui/scroll-area';
 import { cn } from '../lib/utils';
 import { sanitizeHtml } from '../lib/sanitize';
-import { wrapWordsInHtml } from '../lib/chapterHtml';
+import { chapterPlainText, wrapWordsInHtml } from '../lib/chapterHtml';
 import { statusColorsReading } from '../lib/status';
 import { applyPhraseMarks, isPhrase } from '../lib/phrases';
 import { isRtlLanguage } from '../lib/rtl';
 import { canHover } from '../lib/pointer';
 import { findMatches, spansFromText, type SearchMatch } from '../lib/search';
 import ReaderSearch from './ReaderSearch';
+import ChatButton from './ChatButton';
 import type {
   AppSettings,
   BookChapter,
@@ -39,6 +41,8 @@ interface ChapterReaderProps {
   initialPageIndex?: number;    // resume position (paged mode: page within the chapter)
   onProgress?: (chapterIndex: number, scrollTop: number, pageIndex?: number, anchor?: number) => void;
   onSaveWord: (word: string, language: string, annotation: Partial<WordAnnotation>) => void;
+  /** Opens AI settings; wired by the same prop ReadingView already receives. */
+  onConfigureAi?: () => void;
 }
 
 const clamp = (n: number, lo: number, hi: number) => Math.max(lo, Math.min(n, hi));
@@ -67,7 +71,9 @@ export default function ChapterReader({
   initialPageIndex,
   onProgress,
   onSaveWord,
+  onConfigureAi,
 }: ChapterReaderProps) {
+  const { t } = useTranslation();
   const isPaged = settings.readerMode === 'paged';
   // RTL-script languages (Persian, Arabic, …) flow right-to-left; paged mode
   // also flips page advance direction (columns fill right-to-left).
@@ -84,6 +90,9 @@ export default function ChapterReader({
   const hoverIntentTimerRef = useRef<number | null>(null);
   const [selectedWord, setSelectedWord] = useState<string | null>(null);
   const [isAnnotationOpen, setIsAnnotationOpen] = useState(false);
+  // Set by the 'ai-translate' double-tap action: the dialog opens already
+  // translating, instead of sending the user to a dictionary.
+  const [autoTranslateOnOpen, setAutoTranslateOnOpen] = useState(false);
   const [quickMenu, setQuickMenu] = useState<{ word: string; display: string; anchor: StatusArcAnchor } | null>(null);
   // Touch has no hover: tapping an annotated word opens the compact info card
   // the desktop gets on hover; the card is tapped again to open the editor.
@@ -196,6 +205,19 @@ export default function ChapterReader({
     if (!chapter) return '';
     return wrapWordsInHtml(sanitizeHtml(chapter.html));
   }, [chapter]);
+
+  // The AI context extractor needs the text the word was tapped in. Passing an
+  // empty list (or the whole book) would either send no `Context:` line at all
+  // or take the sentence from a different chapter — so hand it this chapter's
+  // plain text as a single synthetic source.
+  const contextTexts = useMemo<TextContent[]>(() => [{
+    id: text.id,
+    title: text.title,
+    content: chapter ? chapterPlainText(chapter.html) : text.content,
+    language: text.language,
+    createdAt: text.createdAt,
+    updatedAt: text.updatedAt,
+  }], [text, chapter]);
 
   // CRITICAL: memoize the dangerouslySetInnerHTML OBJECT. React compares this
   // prop by identity (propKey !== lastProp) and re-applies innerHTML whenever
@@ -650,6 +672,7 @@ export default function ChapterReader({
     }
     setMobileInfo(null);
     setSelectedWord(word);
+    setAutoTranslateOnOpen(false);
     setIsAnnotationOpen(true);
   };
 
@@ -658,6 +681,14 @@ export default function ChapterReader({
     if (action === 'none') return;
     if (action === 'annotate') {
       handleWordClick(word);
+      return;
+    }
+    if (action === 'ai-translate') {
+      // AI lookup instead of the external dictionary: open the editor and let
+      // it translate the word on open (falls back to the manual field).
+      setSelectedWord(word);
+      setAutoTranslateOnOpen(true);
+      setIsAnnotationOpen(true);
       return;
     }
     if (action === 'dictionary') {
@@ -985,6 +1016,7 @@ export default function ChapterReader({
           {chapter.title}
         </h4>
         <div className="flex items-center gap-2 shrink-0">
+          <ChatButton inline currentTextId={text.id} onConfigure={onConfigureAi} />
           {searchOpen ? (
             <ReaderSearch
               query={searchQuery}
@@ -1003,7 +1035,7 @@ export default function ChapterReader({
               variant="ghost"
               size="icon"
               onClick={() => setSearchOpen(true)}
-              aria-label="Search in text"
+              aria-label={t('reading.searchInTextAria')}
             >
               <Search className="h-4 w-4" />
             </Button>
@@ -1012,7 +1044,7 @@ export default function ChapterReader({
           <PopoverTrigger asChild>
             <Button variant="outline" size="sm" className="gap-2 shrink-0">
               <List className="h-4 w-4" />
-              <span className="hidden sm:inline">Chapters</span>
+              <span className="hidden sm:inline">{t('reading.chapters')}</span>
             </Button>
           </PopoverTrigger>
           <PopoverContent align="end" className="w-72 p-1 overflow-hidden">
@@ -1194,12 +1226,17 @@ export default function ChapterReader({
           className="gap-1"
         >
           <ChevronLeft className="h-4 w-4" />
-          <span className="hidden sm:inline">Prev</span>
+          <span className="hidden sm:inline">{t('common.prev')}</span>
         </Button>
         <span className="text-xs font-medium text-muted-foreground px-2 whitespace-nowrap">
           {isPaged
-            ? `Page ${pageIndex + 1}/${Math.max(pageCount, 1)} · Ch ${chapterIndex + 1}/${chapters.length}`
-            : `${chapterIndex + 1} / ${chapters.length}`}
+            ? t('reading.pageIndicator', {
+                page: pageIndex + 1,
+                total: Math.max(pageCount, 1),
+                chapter: chapterIndex + 1,
+                chapters: chapters.length,
+              })
+            : t('reading.chapterIndicator', { chapter: chapterIndex + 1, total: chapters.length })}
         </span>
         <Button
           variant="ghost"
@@ -1208,7 +1245,7 @@ export default function ChapterReader({
           onClick={() => (isPaged ? turnPage(1) : goToChapter(chapterIndex + 1))}
           className="gap-1"
         >
-          <span className="hidden sm:inline">Next</span>
+          <span className="hidden sm:inline">{t('common.next')}</span>
           <ChevronRight className="h-4 w-4" />
         </Button>
       </div>
@@ -1221,9 +1258,10 @@ export default function ChapterReader({
         langConfig={langConfig}
         vocabulary={vocabulary}
         language={text.language}
-        contextLabel="from current text"
+        contextLabel={t('reading.fromCurrentText')}
         sourceTextId={text.id}
-        texts={[] as TextContent[]} // ChapterReader doesn't have access to all texts; context extraction only works in ReadingView
+        texts={contextTexts}
+        autoTranslateOnOpen={autoTranslateOnOpen}
         onSave={(word, annotation) => onSaveWord(word, text.language, annotation)}
       />
     </div>

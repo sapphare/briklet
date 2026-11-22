@@ -21,11 +21,33 @@
  *   debounced save, so migration happens once and stays stamped.
  */
 
-import type { AppState } from '../types';
+import type { AiSettings, AppState } from '../types';
 import { normalizeViewPreferences } from './preferences.ts';
+import { createDefaultGamification } from './gamification.ts';
 
 /** The schema version this build writes. Bump when the shape changes. */
-export const CURRENT_SCHEMA_VERSION = 3;
+export const CURRENT_SCHEMA_VERSION = 8;
+
+export const DEFAULT_AI_SETTINGS: AiSettings = {
+  enabled: false,
+  mode: 'own-key',
+  provider: 'openrouter',
+  openRouterModel: 'google/gemini-3.1-flash-lite',
+  anthropicModel: 'claude-haiku-4-5',
+  translationTarget: 'en',
+};
+
+/** AI settings with the v8 translation target derived from the state's home
+    language. One place for the rule, so migrations, hydration and backup
+    import cannot drift: an explicit target always wins, otherwise the home
+    language, otherwise English. Never mutates the caller's object. */
+export function normalizeAiSettings(ai: Partial<AiSettings> | undefined, homeLanguage?: string): AiSettings {
+  return {
+    ...DEFAULT_AI_SETTINGS,
+    ...ai,
+    translationTarget: ai?.translationTarget ?? homeLanguage ?? 'en',
+  };
+}
 
 /** A migration step: transforms a state of version N into version N+1. */
 export type StateMigration = (state: AppState) => AppState;
@@ -50,6 +72,53 @@ const MIGRATIONS: Record<number, StateMigration> = {
   3: state => ({
     ...state,
     preferences: normalizeViewPreferences((state as Partial<AppState>).preferences),
+  }),
+  // v4: interface locale. Existing users get English (the language the UI was
+  // already in); a FRESH install leaves it unset so the browser detector picks.
+  4: state => ({
+    ...state,
+    settings: {
+      ...state.settings,
+      uiLocale: state.settings.uiLocale ?? 'en',
+    },
+  }),
+  // v5: gamification system. Initialize with defaults for all existing users.
+  5: state => ({
+    ...state,
+    gamification: createDefaultGamification(),
+  }),
+  // v6: AI settings. AI remains off until the user opts in; existing choices survive.
+  6: state => ({ ...state, settings: { ...state.settings, ai: { ...DEFAULT_AI_SETTINGS, ...state.settings.ai } } }),
+  // v7: optional streak freeze. Preserve any existing opt-in and streak data.
+  7: state => {
+    const gamification = state.gamification ?? createDefaultGamification();
+    const streakSettings = gamification.settings ?? createDefaultGamification().settings;
+    return {
+      ...state,
+      gamification: {
+        ...gamification,
+        streak: {
+          ...createDefaultGamification().streak,
+          ...gamification.streak,
+          freezeAvailable: gamification.streak?.freezeAvailable ?? false,
+        },
+        settings: {
+          ...createDefaultGamification().settings,
+          ...streakSettings,
+          streakFreeze: streakSettings.streakFreeze ?? false,
+        },
+      },
+    };
+  },
+  // v8: explicit target language for AI translations. Existing users get their
+  // home language (or English) instead of deriving it from the UI locale; a
+  // choice that already exists is preserved untouched.
+  8: state => ({
+    ...state,
+    settings: {
+      ...state.settings,
+      ai: normalizeAiSettings(state.settings.ai, state.settings.homeLanguage),
+    },
   }),
 };
 
@@ -117,5 +186,12 @@ export function migrateState(raw: unknown): AppState | null {
     ...migrated,
     schemaVersion: CURRENT_SCHEMA_VERSION,
     preferences: normalizeViewPreferences(migrated.preferences),
+    settings: {
+      ...migrated.settings,
+      uiLocale: migrated.settings.uiLocale ?? 'en',
+      // Also repairs current-version blobs that lost the field (hand-edited backup,
+      // partial restore): the user's home language is the honest default.
+      ai: normalizeAiSettings(migrated.settings.ai, migrated.settings.homeLanguage),
+    },
   };
 }

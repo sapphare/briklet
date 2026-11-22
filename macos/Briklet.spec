@@ -1,11 +1,25 @@
 # -*- mode: python ; coding: utf-8 -*-
+"""PyInstaller spec for the macOS shell.
 
+Paths are resolved from this spec's location, so the build always packages the
+checkout it runs in (the previous hardcoded /Users/.../Documents/Briklet-main
+paths silently packaged a different tree). Run from the repo root:
+
+    macos/.venv/bin/pyinstaller --noconfirm --distpath macos/dist \
+        --workpath macos/build macos/Briklet.spec
+"""
+
+import os
+from pathlib import Path
+
+ROOT = Path(SPECPATH).resolve().parent
+MACOS = ROOT / "macos"
 
 a = Analysis(
-    ['/Users/safarghiyasov/Documents/Briklet-main/macos/app.py'],
+    [str(MACOS / 'app.py')],
     pathex=[],
     binaries=[],
-    datas=[('/Users/safarghiyasov/Documents/Briklet-main/dist', 'webdist'), ('/Users/safarghiyasov/Documents/Briklet-main/macos/briklet_store.py', '.')],
+    datas=[(str(ROOT / 'dist'), 'webdist'), (str(MACOS / 'briklet_store.py'), '.')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
@@ -32,7 +46,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=['/Users/safarghiyasov/Documents/Briklet-main/macos/icon.icns'],
+    icon=[str(MACOS / 'icon.icns')],
 )
 coll = COLLECT(
     exe,
@@ -46,6 +60,6 @@ coll = COLLECT(
 app = BUNDLE(
     coll,
     name='Briklet.app',
-    icon='/Users/safarghiyasov/Documents/Briklet-main/macos/icon.icns',
+    icon=str(MACOS / 'icon.icns'),
     bundle_identifier=None,
 )

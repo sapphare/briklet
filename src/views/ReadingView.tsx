@@ -1,4 +1,6 @@
+import { useGamification } from '../hooks/useGamification';
 import React, { useState, useMemo, useEffect, useRef } from 'react';
+import { useTranslation } from 'react-i18next';
 import { useApp } from '../context/AppContext';
 import { Button } from '../components/ui/button';
 import { AnimatePresence } from 'motion/react';
@@ -29,6 +31,7 @@ import { canHover } from '../lib/pointer';
 import { findMatches } from '../lib/search';
 import WordAnnotationDialog from '../components/WordAnnotationDialog';
 import ChapterReader from '../components/ChapterReader';
+import ChatButton from '../components/ChatButton';
 import ReaderSearch from '../components/ReaderSearch';
 import { useWordTap } from '../components/useWordTap';
 import WordStatusArc, { type StatusArcAnchor } from '../components/WordStatusArc';
@@ -38,6 +41,7 @@ import { elementAtTextOffset, firstVisibleWordElement, scrollElementToTop, textO
 interface ReadingViewProps {
   textId: string;
   onBack: () => void;
+  onConfigureAi?: () => void;
 }
 
 /** Character offset of the word at the top of the scroll container — the
@@ -48,9 +52,32 @@ const tokenAnchor = (scroller: HTMLElement | null, container: HTMLElement | null
   return el ? textOffsetOf(container, el) : undefined;
 };
 
-export default function ReadingView({ textId, onBack }: ReadingViewProps) {
+export default function ReadingView({ textId, onBack, onConfigureAi }: ReadingViewProps) {
   const { texts, vocabulary, saveWord, languages, settings, updateSettings, readingProgress, saveReadingProgress } = useApp();
-  const text = texts.find(t => t.id === textId);
+  const { t } = useTranslation();
+  const text = texts.find(item => item.id === textId);
+  const { recordReading } = useGamification();
+  const recordReadingRef = useRef(recordReading);
+  recordReadingRef.current = recordReading;
+  useEffect(() => {
+    if (!text) return;
+    let elapsed = 0;
+    let previous = performance.now();
+    const timer = window.setInterval(() => {
+      const now = performance.now();
+      // Suspension/background time and open dialogs do not count as reading.
+      if (!document.hidden && !document.querySelector('[role="dialog"]')) {
+        elapsed += Math.min(now - previous, 1000);
+        if (elapsed >= 60_000) {
+          recordReadingRef.current(1);
+          elapsed -= 60_000;
+        }
+      }
+      previous = now;
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [textId, !!text]);
+
   // RTL-script languages (Persian, Arabic, …) flow right-to-left in the reader.
   const isRtl = text ? isRtlLanguage(text.language) : false;
   
@@ -62,6 +89,9 @@ export default function ReadingView({ textId, onBack }: ReadingViewProps) {
   const [hoverIntent, setHoverIntent] = useState(false);
   const hoverIntentTimerRef = useRef<number | null>(null);
   const [isAnnotationOpen, setIsAnnotationOpen] = useState(false);
+  // Set by the 'ai-translate' double-tap action: the dialog opens already
+  // translating, instead of sending the user to a dictionary.
+  const [autoTranslateOnOpen, setAutoTranslateOnOpen] = useState(false);
   // Touch has no hover: tapping an annotated word opens the compact info card
   // the desktop gets on hover; the card is tapped again to open the editor.
   const [mobileInfo, setMobileInfo] = useState<{ word: string; anchor: WordInfoAnchor } | null>(null);
@@ -168,7 +198,7 @@ export default function ReadingView({ textId, onBack }: ReadingViewProps) {
     };
   }, []);
 
-  if (!text) return <div>Text not found</div>;
+  if (!text) return <div>{t('reading.textNotFound')}</div>;
 
   const langConfig = languages.find(l => l.id === text.language);
 
@@ -366,6 +396,7 @@ export default function ReadingView({ textId, onBack }: ReadingViewProps) {
     }
     setMobileInfo(null);
     setSelectedWord(word);
+    setAutoTranslateOnOpen(false);
     setIsAnnotationOpen(true);
   };
 
@@ -378,6 +409,14 @@ export default function ReadingView({ textId, onBack }: ReadingViewProps) {
     if (action === 'none') return;
     if (action === 'annotate') {
       handleWordClick(word);
+      return;
+    }
+    if (action === 'ai-translate') {
+      // AI lookup instead of the external dictionary: open the editor and let
+      // it translate the word on open (falls back to the manual field).
+      setSelectedWord(word);
+      setAutoTranslateOnOpen(true);
+      setIsAnnotationOpen(true);
       return;
     }
     if (action === 'dictionary') {
@@ -549,17 +588,14 @@ export default function ReadingView({ textId, onBack }: ReadingViewProps) {
       let lastRect: DOMRect | null = null;
       selectedSpans.forEach((span, i) => {
         text += span.textContent || '';
-        const rect = span.getBoundingClientRect();
+        const rect = span.getBoundingClientRect() as DOMRect;
         if (i === 0) firstRect = rect;
         lastRect = rect;
       });
       if (firstRect && lastRect) {
-        const combinedRect = new DOMRect(
-          firstRect.left,
-          firstRect.top,
-          lastRect.right - firstRect.left,
-          Math.max(firstRect.height, lastRect.height)
-        );
+        const { left: l, top: t, right: r, height: h } = firstRect;
+        const { height: h2 } = lastRect;
+        const combinedRect = new DOMRect(l, t, r - l, Math.max(h, h2));
         setCopySelection({ text: text.trim(), rect: combinedRect });
       }
     }
@@ -682,14 +718,15 @@ export default function ReadingView({ textId, onBack }: ReadingViewProps) {
       {/* Reading Header */}
       <div className="app-top-bar border-b border-hairline bg-background px-2 sm:px-6 flex items-center justify-between gap-1 sticky top-0 z-20">
         <div className="flex min-w-0 flex-1 items-center gap-1 sm:gap-4">
-          <Button variant="ghost" onClick={onBack} className="shrink-0 gap-2 px-2 sm:px-4" aria-label="Back to library">
+          <Button variant="ghost" onClick={onBack} className="h-11 shrink-0 gap-2 px-2 sm:px-4" aria-label={t('reading.backToLibraryAria')}>
             <ChevronLeft className="h-4 w-4" />
-            <span className="hidden sm:inline">Back</span>
+            <span className="hidden sm:inline">{t('common.back')}</span>
           </Button>
           <h3 className="min-w-0 truncate text-sm font-semibold tracking-tight-apple sm:text-lg md:max-w-md">{text.title}</h3>
         </div>
 
         <div className="flex shrink-0 items-center gap-1 sm:gap-2">
+          <ChatButton inline currentTextId={textId} onConfigure={onConfigureAi} />
           {/* In-text search lives in the reader that owns the content: the
               flat token view here, the chapter reader's own header for
               chaptered books (its DOM spans are invisible to this view). */}
@@ -711,7 +748,7 @@ export default function ReadingView({ textId, onBack }: ReadingViewProps) {
               variant="ghost"
               size="icon"
               onClick={() => setSearchOpen(true)}
-              aria-label="Search in text"
+              aria-label={t('reading.searchInTextAria')}
             >
               <Search className="h-4 w-4" />
             </Button>
@@ -728,7 +765,7 @@ export default function ReadingView({ textId, onBack }: ReadingViewProps) {
                   applySelection(0, null);
                 }
               }}
-              aria-label={copyMode ? 'Exit copy mode' : 'Enter copy mode'}
+              aria-label={copyMode ? t('reading.exitCopyMode') : t('reading.enterCopyMode')}
               className="md:hidden"
             >
               <Copy className="h-4 w-4" />
@@ -736,18 +773,18 @@ export default function ReadingView({ textId, onBack }: ReadingViewProps) {
           )}
           <Popover>
             <PopoverTrigger asChild>
-              <Button variant="ghost" size="icon" aria-label="Display settings">
+              <Button variant="ghost" size="icon" aria-label={t('reading.displaySettingsAria')}>
                 <Settings2 className="h-4 w-4" />
               </Button>
             </PopoverTrigger>
             <PopoverContent className="w-80">
               <div className="space-y-4">
-                <h4 className="font-semibold text-lg tracking-tight-apple">Display Settings</h4>
+                <h4 className="font-semibold text-lg tracking-tight-apple">{t('reading.displaySettingsTitle')}</h4>
                 <div className="space-y-3">
                   <div className="flex justify-between">
                     <Label className="flex items-center gap-2 text-base font-medium">
                       <Type className="h-4 w-4" />
-                      Font Size
+                      {t('reading.fontSize')}
                     </Label>
                     <span className="text-sm text-muted-foreground">{settings.fontSize}px</span>
                   </div>
@@ -766,7 +803,7 @@ export default function ReadingView({ textId, onBack }: ReadingViewProps) {
                   <div className="flex justify-between">
                     <Label className="flex items-center gap-2 text-base font-medium">
                       <AlignLeft className="h-4 w-4" />
-                      Line Height
+                      {t('reading.lineHeight')}
                     </Label>
                     <span className="text-sm text-muted-foreground">{settings.lineHeight}</span>
                   </div>
@@ -785,7 +822,7 @@ export default function ReadingView({ textId, onBack }: ReadingViewProps) {
                   <div className="flex items-center justify-between">
                     <Label className="flex items-center gap-2 text-base font-medium">
                       <Type className="h-4 w-4" />
-                      Book Font
+                      {t('reading.bookFont')}
                     </Label>
                     <Switch
                       checked={settings.useBookFont}
@@ -797,7 +834,7 @@ export default function ReadingView({ textId, onBack }: ReadingViewProps) {
                   <div className="space-y-3">
                     <Label className="flex items-center gap-2 text-base font-medium">
                       <AlignLeft className="h-4 w-4" />
-                      Reading Mode
+                      {t('reading.readingMode')}
                     </Label>
                     <div className="flex rounded-full border border-hairline bg-muted/50 p-0.5 gap-0.5">
                       {(['paged', 'scrolled'] as const).map(mode => (
@@ -812,7 +849,7 @@ export default function ReadingView({ textId, onBack }: ReadingViewProps) {
                               : "text-muted-foreground hover:text-foreground",
                           )}
                         >
-                          {mode === 'paged' ? 'Pages' : 'Scroll'}
+                          {mode === 'paged' ? t('reading.pages') : t('reading.scroll')}
                         </button>
                       ))}
                     </div>
@@ -841,6 +878,7 @@ export default function ReadingView({ textId, onBack }: ReadingViewProps) {
             onProgress={(chapterIndex, scrollTop, pageIndex, anchor) =>
               saveReadingProgress(text.id, chapterIndex, scrollTop, pageIndex, anchor)
             }
+            onConfigureAi={onConfigureAi}
             onSaveWord={(word, language, annotation) =>
               saveWord(word, language, { ...annotation, sourceTextId: text.id })
             }
@@ -952,7 +990,7 @@ export default function ReadingView({ textId, onBack }: ReadingViewProps) {
               setCopySelection(null);
               setCopyMode(false);
             }}
-            aria-label="Copy selected text"
+            aria-label={t('reading.copySelectedAria')}
             className="h-8 w-8"
           >
             <Copy className="h-4 w-4" />
@@ -966,7 +1004,7 @@ export default function ReadingView({ textId, onBack }: ReadingViewProps) {
               setCopySelection(null);
               setCopyMode(false);
             }}
-            aria-label="Annotate selected text"
+            aria-label={t('reading.annotateSelectedAria')}
             className="h-8 w-8"
           >
             <Scissors className="h-4 w-4" />
@@ -978,7 +1016,7 @@ export default function ReadingView({ textId, onBack }: ReadingViewProps) {
               setCopySelection(null);
               setCopyMode(false);
             }}
-            aria-label="Dismiss"
+            aria-label={t('reading.dismissAria')}
             className="h-8 w-8"
           >
             <X className="h-4 w-4" />
@@ -994,9 +1032,10 @@ export default function ReadingView({ textId, onBack }: ReadingViewProps) {
         langConfig={langConfig}
         vocabulary={vocabulary}
         language={text.language}
-        contextLabel="from current text"
+        contextLabel={t('reading.fromCurrentText')}
         sourceTextId={text.id}
         texts={texts}
+        autoTranslateOnOpen={autoTranslateOnOpen}
         onSave={(word, annotation) => {
           saveWord(word, text.language, { ...annotation, sourceTextId: text.id });
         }}

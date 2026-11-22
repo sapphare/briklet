@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useTranslation } from 'react-i18next';
 import { AnimatePresence, motion } from 'motion/react';
 import { cn } from '../lib/utils';
-import { statusDotColors, statusLabels } from '../lib/status';
+import { statusDotColors, statusLabelKey } from '../lib/status';
 import type { LearningStatus } from '../types';
 
 export interface StatusArcAnchor {
@@ -117,6 +118,7 @@ export default function WordStatusArc({
     return () => window.removeEventListener('keydown', closeOnEscape);
   }, [anchor, onClose]);
 
+  const { t } = useTranslation();
   const layout = anchor ? getLayout(anchor) : null;
   // The ring is laid out during render; the gesture listeners read the latest
   // geometry through this ref (assigned after every render).
@@ -228,7 +230,7 @@ export default function WordStatusArc({
         <>
           <motion.button
             type="button"
-            aria-label="Close status choices"
+            aria-label={t('reading.closeStatusChoicesAria')}
             className="fixed inset-0 z-[118] cursor-default bg-transparent"
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
@@ -259,7 +261,7 @@ export default function WordStatusArc({
           />
           <motion.div
             role="menu"
-            aria-label={`Set status for ${word}`}
+            aria-label={t('reading.setStatusForAria', { word })}
             data-slot="word-status-arc"
             className="pointer-events-none fixed inset-0 z-[120]"
             style={{ transformOrigin: `${layout.originX}px ${layout.originY}px` }}
@@ -277,8 +279,8 @@ export default function WordStatusArc({
                   type="button"
                   role="menuitemradio"
                   aria-checked={selected}
-                  aria-label={statusLabels[status]}
-                  title={statusLabels[status]}
+                  aria-label={t(`common.status.${statusLabelKey[status]}`)}
+                  title={t(`common.status.${statusLabelKey[status]}`)}
                   data-status={status}
                   data-selected={selected}
                   data-slot="status-arc-item"
@@ -320,7 +322,7 @@ export default function WordStatusArc({
                 transition={{ duration: 0.12, ease: 'easeOut' }}
               >
                 <span className={cn('size-2.5 rounded-full', statusDotColors[readout.status])} />
-                {statusLabels[readout.status]}
+                {t(`common.status.${statusLabelKey[readout.status]}`)}
               </motion.div>
             )}
           </motion.div>

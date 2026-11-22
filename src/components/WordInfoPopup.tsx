@@ -1,9 +1,10 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
 import { motion } from 'motion/react';
 import { Pencil } from 'lucide-react';
 import { Badge } from './ui/badge';
 import { cn } from '../lib/utils';
-import { statusColorsReading, statusLabels } from '../lib/status';
+import { statusColorsReading, statusLabelKey } from '../lib/status';
 import { resolveTranslation } from '../lib/vocab';
 import AnnotationImage from './AnnotationImage';
 import type { WordAnnotation } from '../types';
@@ -47,6 +48,7 @@ export default function WordInfoPopup({
   onDismiss,
 }: WordInfoPopupProps) {
   const panelRef = useRef<HTMLDivElement>(null);
+  const { t } = useTranslation();
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
 
   const reposition = useCallback(() => {
@@ -95,7 +97,7 @@ export default function WordInfoPopup({
         ref={panelRef}
         data-slot="word-info-popup"
         role={interactive ? 'button' : undefined}
-        aria-label={interactive ? `Edit ${annotation.word}` : undefined}
+        aria-label={interactive ? t('reading.editWordAria', { word: annotation.word }) : undefined}
         initial={{ opacity: 0, y: 5, scale: 0.95 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
         exit={{ opacity: 0, y: 5, scale: 0.95 }}
@@ -119,7 +121,7 @@ export default function WordInfoPopup({
         <div className="text-primary font-medium line-clamp-2">{resolveTranslation(vocabulary, annotation)}</div>
         {annotation.parentWord && (
           <div className="text-[10px] text-muted-foreground mt-1 italic flex items-center gap-1">
-            <span className="opacity-60">Parent:</span>
+            <span className="opacity-60">{t('reading.parentLabel')}</span>
             <span className="font-medium text-foreground">{annotation.parentWord}</span>
           </div>
         )}
@@ -135,14 +137,14 @@ export default function WordInfoPopup({
               variant="outline"
               className={cn('text-[9px] px-1 py-0 h-4 rounded-full', statusColorsReading[annotation.status])}
             >
-              {statusLabels[annotation.status]}
+              {t(`common.status.${statusLabelKey[annotation.status]}`)}
             </Badge>
           </div>
         )}
         {interactive && (
           <div className="mt-2 flex items-center gap-1 border-t border-hairline pt-2 text-[11px] font-medium text-muted-foreground">
             <Pencil className="h-3 w-3" />
-            Tap to edit
+            {t('reading.tapToEdit')}
           </div>
         )}
       </motion.div>

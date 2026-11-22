@@ -1,4 +1,5 @@
 import { useState, useRef, useMemo, useEffect, type DragEvent } from 'react';
+import { useTranslation } from 'react-i18next';
 import { useApp } from '../context/AppContext';
 import { useToast } from '../App';
 import { TextContent, WordAnnotation, BookChapter, type BookCompletion, type LibraryCompletionFilter } from '../types';
@@ -23,20 +24,23 @@ import {
 } from '../components/ui/select';
 import { Label } from '../components/ui/label';
 import { Checkbox } from '../components/ui/checkbox';
-import { BookOpen, Trash2, Search, Plus, Upload, Loader2, FileText, ImagePlus, X } from 'lucide-react';
+import { BookOpen, Trash2, Search, Plus, Upload, Loader2, FileText, ImagePlus, SlidersHorizontal, Sparkles, X } from 'lucide-react';
 import { motion } from 'motion/react';
 import { cn } from '../lib/utils';
+import AiStoryDialog from '../components/AiStoryDialog';
 import { parseBookFile, BookFormat, chunkPlainText, MAX_CHAPTER_CHARS } from '../lib/books';
 import { downscaleImageToDataUrl } from '../lib/images';
 import { isRtlLanguage } from '../lib/rtl';
 import { textWordCoverage } from '../lib/progress';
-import { completionFromCoverage, completionLabels } from '../lib/bookStatus';
+import { completionFromCoverage } from '../lib/bookStatus';
 import { safeLanguageFilter } from '../lib/preferences';
 import PageLayout from '../components/PageLayout';
 import PageHeader from '../components/PageHeader';
 
 interface LibraryViewProps {
   onOpenText: (id: string) => void;
+  /** Opens AI settings from the story dialog's setup notice. */
+  onConfigureAi?: () => void;
   /** One-shot actions handed off from the Home empty state: arrive with the
    *  Add New Text dialog open (autoOpenAdd) or the import file picker
    *  triggered (autoPickImport). The App expires them on navigation away, so
@@ -45,13 +49,18 @@ interface LibraryViewProps {
   autoPickImport?: boolean;
 }
 
-export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport }: LibraryViewProps) {
+export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport, onConfigureAi }: LibraryViewProps) {
   const {
     texts, languages, addText, updateText, deleteText, vocabulary, readingProgress,
     preferences, updatePreferences,
   } = useApp();
   const { addToast } = useToast();
+  const { t } = useTranslation();
   const [isAddDialogOpen, setIsAddDialogOpen] = useState(false);
+  const [isStoryOpen, setIsStoryOpen] = useState(false);
+  // Mobile: the filter controls collapse behind a toggle so the first card and
+  // its CTA stay on the first screen; desktop always shows them.
+  const [filtersOpen, setFiltersOpen] = useState(false);
   const [editingText, setEditingText] = useState<TextContent | null>(null);
   const [textToDelete, setTextToDelete] = useState<TextContent | null>(null);
   const [deleteAnnotations, setDeleteAnnotations] = useState(false);
@@ -64,6 +73,8 @@ export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport }:
   const setLangFilter = (value: string) => updatePreferences({ libraryLanguage: value });
   const setCompletionFilter = (value: LibraryCompletionFilter) =>
     updatePreferences({ libraryCompletion: value });
+  // Badge for the mobile Filters toggle: only non-default selections count.
+  const activeFilterCount = (langFilter !== 'all' ? 1 : 0) + (completionFilter !== 'all' ? 1 : 0);
   const [isImporting, setIsImporting] = useState(false);
   // Quick cover swap from the card "..." menu (no dialog hop).
   const cardCoverInputRef = useRef<HTMLInputElement>(null);
@@ -149,9 +160,9 @@ export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport }:
     try {
       const coverUrl = await downscaleImageToDataUrl(file, 600);
       updateText(textId, { coverUrl });
-      addToast('Cover updated');
+      addToast(t('toasts.coverUpdated'));
     } catch {
-      addToast('Could not use that image — pick a different file', 'error');
+      addToast(t('toasts.invalidImage'), 'error');
     } finally {
       cardCoverTargetRef.current = null;
     }
@@ -164,7 +175,7 @@ export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport }:
       setCoverFile(await downscaleImageToDataUrl(file, 600));
       setCoverRemoved(false); // a fresh upload overrides any removal choice
     } catch {
-      addToast('Could not use that image — pick a different file', 'error');
+      addToast(t('toasts.invalidImage'), 'error');
     } finally {
       setIsUploadingCover(false);
     }
@@ -174,7 +185,7 @@ export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport }:
     if (!file) return;
     const ext = (file.name.split('.').pop() || '').toLowerCase();
     if (ext !== 'epub' && ext !== 'fb2') {
-      addToast('Unsupported file type — use .epub or .fb2', 'error');
+      addToast(t('toasts.unsupportedFile'), 'error');
       return;
     }
     setIsImporting(true);
@@ -187,7 +198,7 @@ export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport }:
       });
       const langMatch = book.language && languages.some(l => l.id === book.language);
       if (book.language && !langMatch) {
-        addToast(`Language "${book.language}" isn't configured — pick one below`, 'info');
+        addToast(t('toasts.languageNotConfigured', { language: book.language }), 'info');
       }
       let coverUrl: string | undefined;
       if (book.cover) {
@@ -212,10 +223,13 @@ export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport }:
         fontFamily: book.fontFamily,
       });
       setIsAddDialogOpen(true);
-      addToast(`Imported "${book.title || file.name}" (${book.format.toUpperCase()})`);
+      addToast(t('toasts.imported', { title: book.title || file.name, format: book.format.toUpperCase() }));
     } catch (err) {
       addToast(
-        `Failed to parse ${file.name}: ${err instanceof Error ? err.message : 'unknown error'}`,
+        t('toasts.parseFailed', {
+          fileName: file.name,
+          error: err instanceof Error ? err.message : t('common.unknownError'),
+        }),
         'error',
       );
     } finally {
@@ -277,7 +291,7 @@ export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport }:
         fontCss: sameContent ? newText.fontCss : undefined,
         fontFamily: sameContent ? newText.fontFamily : undefined,
       });
-      addToast('Text updated successfully!');
+      addToast(t('toasts.textUpdated'));
     } else {
       // New plain text: auto-chunk when it's a big novel-sized paste. Book
       // imports pass their parsed chapters through untouched.
@@ -288,7 +302,7 @@ export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport }:
           ? newText.chapters
           : chunkedChapters(newText.content, newText.title),
       });
-      addToast('Text added successfully!');
+      addToast(t('toasts.textAdded'));
     }
     setEditingText(null);
     setCoverFile(undefined);
@@ -304,7 +318,7 @@ export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport }:
     if (!textToDelete) return;
     deleteText(textToDelete.id, { cascadeVocab: deleteAnnotations });
     addToast(
-      deleteAnnotations && annotationCount > 0 ? 'Text and its word annotations deleted' : 'Text deleted',
+      deleteAnnotations && annotationCount > 0 ? t('toasts.textAndAnnotationsDeleted') : t('toasts.textDeleted'),
       'info',
     );
     setTextToDelete(null);
@@ -346,10 +360,18 @@ export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport }:
 
   /** Completion-filter options, in the order the statuses progress. */
   const completionOptions: { value: LibraryCompletionFilter; label: string }[] = [
-    { value: 'all', label: 'All statuses' },
-    { value: 'not-started', label: completionLabels['not-started'] },
-    { value: 'in-progress', label: completionLabels['in-progress'] },
-    { value: 'finished', label: completionLabels.finished },
+    { value: 'all', label: t('common.allStatuses') },
+    { value: 'not-started', label: t('common.completion.notStarted') },
+    { value: 'in-progress', label: t('common.completion.inProgress') },
+    { value: 'finished', label: t('common.completion.finished') },
+  ];
+
+  // Chips shown when the mobile filter panel is collapsed: only real filters
+  // (the search text lives in its own field), at most two plus an overflow
+  // count, with an explicit clear-all.
+  const activeFilterChips = [
+    ...(langFilter !== 'all' ? [{ key: 'language', label: languages.find(language => language.id === langFilter)?.name ?? langFilter, clear: () => setLangFilter('all') }] : []),
+    ...(completionFilter !== 'all' ? [{ key: 'status', label: completionOptions.find(option => option.value === completionFilter)?.label ?? completionFilter, clear: () => setCompletionFilter('all') }] : []),
   ];
 
   return (
@@ -365,8 +387,8 @@ export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport }:
     >
       <PageHeader
         icon={BookOpen}
-        title="Library"
-        subtitle="Manage the texts and books in your reading collection."
+        title={t('library.title')}
+        subtitle={t('library.subtitle')}
         actions={(
           <>
             <Button
@@ -376,11 +398,15 @@ export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport }:
               disabled={isImporting}
             >
               {isImporting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
-              {isImporting ? 'Parsing…' : 'Import File'}
+              {isImporting ? t('library.parsing') : t('library.importFile')}
+            </Button>
+            <Button variant="outline" className="gap-2" onClick={() => setIsStoryOpen(true)}>
+              <Sparkles className="h-4 w-4" />
+              {t('library.generateWithAi')}
             </Button>
             <Button className="gap-2" onClick={openAddDialog}>
               <Plus className="h-4 w-4" />
-              Add New Text
+              {t('library.addNewText')}
             </Button>
           </>
         )}
@@ -390,24 +416,42 @@ export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport }:
           status pair, then the mobile action row (desktop keeps them in the
           header). Stacked on narrow screens, side by side when there's room. */}
       <div className="flex flex-col gap-4 rounded-xl border border-border/70 bg-card p-4">
-        <div className="relative w-full">
-          <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-          <Input 
-            placeholder="Search texts..." 
-            className="pl-10"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-          />
+        <div className="flex items-center gap-2">
+          <div className="relative min-w-0 flex-1">
+            <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              placeholder={t('library.searchPlaceholder')}
+              className="pl-10"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+            />
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            className="min-h-11 shrink-0 gap-2 md:hidden"
+            aria-expanded={filtersOpen}
+            aria-controls="library-filters"
+            onClick={() => setFiltersOpen(open => !open)}
+          >
+            <SlidersHorizontal className="h-4 w-4" />
+            {t('library.filters')}
+            {activeFilterCount > 0 && (
+              <span className="inline-flex size-5 items-center justify-center rounded-full bg-primary text-[10px] font-bold text-primary-foreground">
+                {activeFilterCount}
+              </span>
+            )}
+          </Button>
         </div>
 
-        <div className="grid gap-3 sm:grid-cols-2 md:max-w-lg">
+        <div id="library-filters" className={cn('grid gap-3 sm:grid-cols-2 md:max-w-lg', !filtersOpen && 'hidden md:grid')}>
           {/* Language filter */}
           <Select value={langFilter} onValueChange={(val) => setLangFilter(val ?? 'all')}>
-            <SelectTrigger aria-label="Library language filter" className="w-full">
-              <SelectValue placeholder="All languages" />
+            <SelectTrigger aria-label={t('library.languageFilterAria')} className="w-full">
+              <SelectValue placeholder={t('common.allLanguages')} />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="all">All languages</SelectItem>
+              <SelectItem value="all">{t('common.allLanguages')}</SelectItem>
               {languages.map(lang => (
                 <SelectItem key={lang.id} value={lang.id}>{lang.name}</SelectItem>
               ))}
@@ -420,8 +464,8 @@ export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport }:
             value={completionFilter}
             onValueChange={(val) => setCompletionFilter((val ?? 'all') as LibraryCompletionFilter)}
           >
-            <SelectTrigger aria-label="Library status filter" className="w-full">
-              <SelectValue placeholder="All statuses" />
+            <SelectTrigger aria-label={t('library.statusFilterAria')} className="w-full">
+              <SelectValue placeholder={t('common.allStatuses')} />
             </SelectTrigger>
             <SelectContent>
               {completionOptions.map(option => (
@@ -431,7 +475,7 @@ export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport }:
           </Select>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 md:hidden">
+        <div className={cn('flex flex-wrap items-center gap-2 md:hidden', !filtersOpen && 'hidden')}>
           <input
             ref={fileInputRef}
             type="file"
@@ -464,13 +508,58 @@ export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport }:
             ) : (
               <Upload className="h-4 w-4" />
             )}
-            {isImporting ? 'Parsing…' : 'Import File'}
+            {isImporting ? t('library.parsing') : t('library.importFile')}
           </Button>
-          <Button className="gap-2" onClick={openAddDialog}>
-            <Plus className="h-4 w-4" />
-            Add New Text
+          <Button
+            variant="outline"
+            className="min-h-11 min-w-11"
+            aria-label={t('library.generateWithAi')}
+            title={t('library.generateWithAi')}
+            onClick={() => setIsStoryOpen(true)}
+          >
+            <Sparkles className="h-4 w-4" />
           </Button>
         </div>
+
+        {!filtersOpen && activeFilterChips.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2 md:hidden">
+            {activeFilterChips.slice(0, 2).map(chip => (
+              <button
+                key={chip.key}
+                type="button"
+                data-slot="active-filter-chip"
+                onClick={chip.clear}
+                className="inline-flex min-h-9 items-center gap-1.5 rounded-pill border border-hairline bg-muted px-3 text-xs font-medium text-foreground"
+              >
+                {chip.label}
+                <X className="size-3.5" aria-hidden="true" />
+                <span className="sr-only">{t('common.remove')}</span>
+              </button>
+            ))}
+            {activeFilterChips.length > 2 && (
+              <span className="text-xs text-muted-foreground">+{activeFilterChips.length - 2}</span>
+            )}
+            <button
+              type="button"
+              data-slot="clear-filters"
+              onClick={() => { setLangFilter('all'); setCompletionFilter('all'); }}
+              className="ml-auto text-xs font-semibold text-primary underline-offset-2 hover:underline"
+            >
+              {t('library.clearFilters')}
+            </button>
+          </div>
+        )}
+
+        {/* Primary mobile action stays visible; only the secondary controls
+            live behind the Filters toggle. */}
+        <div className="md:hidden">
+          <Button className="min-h-11 w-full gap-2" onClick={openAddDialog}>
+            <Plus className="h-4 w-4" />
+            {t('library.addNewText')}
+          </Button>
+        </div>
+
+        <AiStoryDialog open={isStoryOpen} onOpenChange={setIsStoryOpen} onConfigureAi={onConfigureAi} />
 
         <Dialog 
           open={isAddDialogOpen} 
@@ -482,14 +571,17 @@ export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport }:
           <DialogContent className="sm:max-w-[600px] flex flex-col overflow-hidden">
             <DialogHeader className="shrink-0">
               <DialogTitle className="text-2xl font-semibold tracking-tight-apple">
-                {editingText ? 'Edit Text' : 'Add New Text'}
+                {editingText ? t('library.editTitle') : t('library.addNewText')}
               </DialogTitle>
               <DialogDescription>
                 {editingText
-                  ? 'Update the text details. Changes apply immediately.'
+                  ? t('library.editDesc')
                   : newText.format
-                    ? `Imported from ${newText.fileName} (${newText.format.toUpperCase()})`
-                    : 'Paste the text you want to read and learn from.'}
+                    ? t('library.importedFrom', {
+                        fileName: newText.fileName,
+                        format: newText.format.toUpperCase(),
+                      })
+                    : t('library.pasteDesc')}
               </DialogDescription>
               {newText.format && newText.author && (
                 <p className="text-xs text-muted-foreground flex items-center gap-1.5">
@@ -500,10 +592,10 @@ export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport }:
             </DialogHeader>
             <div className="grid gap-4 py-4 overflow-y-auto min-h-0 flex-1 pr-1">
               <div className="grid gap-2">
-                <Label htmlFor="title" className="text-sm font-medium">Title</Label>
-                <Input 
+                <Label htmlFor="title" className="text-sm font-medium">{t('library.titleLabel')}</Label>
+                <Input
                   id="title" 
-                  placeholder="e.g., El Principito - Capítulo 1" 
+                  placeholder={t('library.titlePlaceholder')}
                   value={newText.title}
                   dir={isRtlLanguage(newText.language) ? 'rtl' : undefined}
                   onChange={(e) => setNewText({...newText, title: e.target.value})}
@@ -511,7 +603,7 @@ export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport }:
               </div>
               {/* Cover upload */}
               <div className="grid gap-2">
-                <Label className="text-sm font-medium">Cover (Optional)</Label>
+                <Label className="text-sm font-medium">{t('library.coverLabel')}</Label>
                 <div className="flex items-center gap-3">
                   <input
                     ref={coverInputRef}
@@ -527,7 +619,7 @@ export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport }:
                     <div className="relative h-20 w-14 shrink-0 overflow-hidden rounded-md border border-hairline bg-muted">
                       <img
                         src={coverFile || newText.coverUrl}
-                        alt="Cover preview"
+                        alt={t('library.coverPreviewAlt')}
                         className="h-full w-full object-cover"
                       />
                     </div>
@@ -550,7 +642,7 @@ export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport }:
                       ) : (
                         <Upload className="h-4 w-4" />
                       )}
-                      {coverFile || newText.coverUrl ? 'Replace cover' : 'Upload cover'}
+                      {coverFile || newText.coverUrl ? t('library.replaceCover') : t('library.uploadCover')}
                     </Button>
                     {(coverFile || newText.coverUrl) && (
                       <Button
@@ -561,7 +653,7 @@ export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport }:
                         onClick={() => { setCoverFile(undefined); setCoverRemoved(true); }}
                       >
                         <X className="h-3.5 w-3.5" />
-                        Remove
+                        {t('common.remove')}
                       </Button>
                     )}
                   </div>
@@ -569,13 +661,13 @@ export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport }:
               </div>
               <div className="grid grid-cols-2 gap-4">
                 <div className="grid gap-2">
-                  <Label htmlFor="language" className="text-sm font-medium">Language</Label>
+                  <Label htmlFor="language" className="text-sm font-medium">{t('library.languageLabel')}</Label>
                   <Select 
                     value={newText.language} 
                     onValueChange={(val) => setNewText({...newText, language: val ?? newText.language})}
                   >
                     <SelectTrigger>
-                      <SelectValue placeholder="Select language" />
+                      <SelectValue placeholder={t('library.selectLanguage')} />
                     </SelectTrigger>
                     <SelectContent>
                       {languages.map(lang => (
@@ -585,18 +677,18 @@ export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport }:
                   </Select>
                 </div>
                 <div className="grid gap-2">
-                  <Label htmlFor="author" className="text-sm font-medium">Author (Optional)</Label>
-                  <Input 
+                  <Label htmlFor="author" className="text-sm font-medium">{t('library.authorLabel')}</Label>
+                  <Input
                     id="author" 
-                    placeholder="e.g., Mary Shelley" 
+                    placeholder={t('library.authorPlaceholder')}
                     value={newText.author || ''}
                     onChange={(e) => setNewText({...newText, author: e.target.value})}
                   />
                 </div>
               </div>
               <div className="grid gap-2">
-                <Label htmlFor="source" className="text-sm font-medium">Source URL (Optional)</Label>
-                <Input 
+                <Label htmlFor="source" className="text-sm font-medium">{t('library.sourceLabel')}</Label>
+                <Input
                   id="source" 
                   placeholder="https://..." 
                   value={newText.sourceUrl}
@@ -604,10 +696,10 @@ export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport }:
                 />
               </div>
               <div className="grid gap-2">
-                <Label htmlFor="content" className="text-sm font-medium">Content</Label>
+                <Label htmlFor="content" className="text-sm font-medium">{t('library.contentLabel')}</Label>
                 <Textarea 
                   id="content" 
-                  placeholder="Paste your text here..." 
+                  placeholder={t('library.contentPlaceholder')}
                   className="min-h-[200px]"
                   dir={isRtlLanguage(newText.language) ? 'rtl' : undefined}
                   value={newText.content}
@@ -616,8 +708,8 @@ export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport }:
               </div>
             </div>
             <DialogFooter className="shrink-0">
-              <Button variant="outline" onClick={() => setIsAddDialogOpen(false)}>Cancel</Button>
-              <Button onClick={handleSaveText}>{editingText ? 'Save Changes' : 'Add Text'}</Button>
+              <Button variant="outline" onClick={() => setIsAddDialogOpen(false)}>{t('common.cancel')}</Button>
+              <Button onClick={handleSaveText}>{editingText ? t('library.saveChanges') : t('library.addTextButton')}</Button>
             </DialogFooter>
           </DialogContent>
         </Dialog>
@@ -634,18 +726,24 @@ export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport }:
           </div>
           <div className="space-y-2">
             <h3 className="text-xl font-semibold tracking-tight-apple">
-              {texts.length === 0 ? 'No texts found' : 'No texts match these filters'}
+              {texts.length === 0 ? t('library.noTexts') : t('library.noMatch')}
             </h3>
             <p className="text-muted-foreground text-base">
               {texts.length === 0
-                ? 'Add your first text to start learning.'
-                : 'Try a different language or status.'}
+                ? t('library.addFirst')
+                : t('library.tryDifferent')}
             </p>
           </div>
           {texts.length === 0 ? (
-            <Button onClick={openAddDialog} size="lg">
-              Add Text
-            </Button>
+            <div className="flex flex-wrap items-center justify-center gap-3">
+              <Button onClick={openAddDialog} size="lg">
+                {t('library.addTextButton')}
+              </Button>
+              <Button variant="outline" size="lg" className="gap-2" onClick={() => setIsStoryOpen(true)}>
+                <Sparkles className="h-4 w-4" />
+                {t('library.generateWithAi')}
+              </Button>
+            </div>
           ) : (
             <Button
               variant="outline"
@@ -655,7 +753,7 @@ export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport }:
                 updatePreferences({ libraryLanguage: 'all', libraryCompletion: 'all' });
               }}
             >
-              Clear filters
+              {t('library.clearFilters')}
             </Button>
           )}
         </motion.div>
@@ -702,11 +800,9 @@ export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport }:
       >
         <DialogContent className="sm:max-w-[420px]">
           <DialogHeader>
-            <DialogTitle className="text-2xl font-semibold tracking-tight-apple">Delete this text?</DialogTitle>
+            <DialogTitle className="text-2xl font-semibold tracking-tight-apple">{t('library.deleteTitle')}</DialogTitle>
             <DialogDescription className="text-base">
-              Are you sure you want to delete{' '}
-              <span className="font-medium text-foreground">"{textToDelete?.title}"</span>{' '}
-              from the library? This action can't be undone.
+              {t('library.deleteBody', { title: textToDelete?.title })}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter className={annotationCount > 0 ? 'sm:justify-between' : undefined}>
@@ -717,19 +813,17 @@ export default function LibraryView({ onOpenText, autoOpenAdd, autoPickImport }:
                   onCheckedChange={(val) => setDeleteAnnotations(!!val)}
                 />
                 <span>
-                  Also delete its{' '}
-                  <span className="font-medium text-foreground">{annotationCount}</span>{' '}
-                  word annotation{annotationCount === 1 ? '' : 's'}
+                  {t('library.alsoDelete', { count: annotationCount })}
                 </span>
               </label>
             )}
             <div className="flex gap-2">
               <Button variant="outline" autoFocus onClick={() => { setTextToDelete(null); setDeleteAnnotations(false); }}>
-                Cancel
+                {t('common.cancel')}
               </Button>
               <Button variant="destructive" className="gap-2" onClick={confirmDelete}>
                 <Trash2 className="h-4 w-4" />
-                Delete
+                {t('common.delete')}
               </Button>
             </div>
           </DialogFooter>

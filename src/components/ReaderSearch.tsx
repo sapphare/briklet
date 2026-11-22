@@ -1,4 +1,5 @@
 import { Search, X, ChevronUp, ChevronDown } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
 import { Button } from './ui/button';
 import { cn } from '../lib/utils';
 
@@ -29,6 +30,7 @@ export default function ReaderSearch({
   onNext,
   onClose,
 }: ReaderSearchProps) {
+  const { t } = useTranslation();
   const hasQuery = query.trim().length > 0;
 
   return (
@@ -47,7 +49,7 @@ export default function ReaderSearch({
             onClose();
           }
         }}
-        placeholder="Search in text…"
+        placeholder={t('reading.searchPlaceholder')}
         className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground sm:w-44 sm:flex-none"
       />
       {hasQuery && (
@@ -63,7 +65,7 @@ export default function ReaderSearch({
             className="h-8 w-8 shrink-0 sm:h-7 sm:w-7"
             onClick={onPrev}
             disabled={matchCount === 0}
-            aria-label="Previous match"
+            aria-label={t('reading.previousMatchAria')}
           >
             <ChevronUp className="h-3.5 w-3.5" />
           </Button>
@@ -73,7 +75,7 @@ export default function ReaderSearch({
             className="h-8 w-8 shrink-0 sm:h-7 sm:w-7"
             onClick={onNext}
             disabled={matchCount === 0}
-            aria-label="Next match"
+            aria-label={t('reading.nextMatchAria')}
           >
             <ChevronDown className="h-3.5 w-3.5" />
           </Button>
@@ -84,7 +86,7 @@ export default function ReaderSearch({
         size="icon"
         className={cn('h-8 w-8 shrink-0 sm:h-7 sm:w-7', !hasQuery && 'ml-1')}
         onClick={onClose}
-        aria-label="Close search"
+        aria-label={t('reading.closeSearchAria')}
       >
         <X className="h-4 w-4" />
       </Button>

@@ -16,13 +16,14 @@ export const getLastBackupTime = (): number => {
  * callers don't have to supply the rest of AppState.
  */
 export const downloadBackup = (
-  state: Pick<AppState, 'texts' | 'vocabulary' | 'languages' | 'settings'>,
+  state: Pick<AppState, 'texts' | 'vocabulary' | 'languages' | 'settings' | 'gamification'>,
 ) => {
   const data = {
     texts: state.texts,
     vocabulary: state.vocabulary,
     languages: state.languages,
     settings: state.settings,
+    gamification: state.gamification,
     schemaVersion: CURRENT_SCHEMA_VERSION,
     version: '1.0.0',
     exportedAt: Date.now(),

@@ -5,6 +5,11 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="description" content="Briklet — read texts, annotate words, and review vocabulary in any language." />
     <meta name="theme-color" content="#1C1C1A" />
+    <!-- Defence in depth for the desktop shell: the page only talks to its own
+         origin and the two AI providers, so injected book markup cannot load
+         foreign scripts or exfiltrate anything. Inline styles/scripts stay
+         allowed because Vite's dev client and the bundled CSS rely on them. -->
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' https://openrouter.ai https://api.anthropic.com ws: wss:; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; object-src 'none'; frame-src 'none'; base-uri 'self'; form-action 'none'" />
     <link rel="icon" href="/favicon.ico" sizes="any" />
     <link rel="icon" href="/favicon.png" type="image/png" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />

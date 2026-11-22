@@ -51,6 +51,7 @@ interface DesktopApi {
   change_data_folder: (path: string) => Promise<{ cancelled: boolean; adopted?: boolean; error?: string }>;
   choose_data_folder: () => Promise<{ cancelled: boolean; adopted?: boolean; error?: string }>;
   reveal_in_finder: () => Promise<void>;
+  open_external: (url: string) => Promise<void>;
 }
 
 const getDesktopApi = (): DesktopApi | null => {
@@ -144,4 +145,22 @@ export const revealInFinder = async (): Promise<void> => {
   const api = getDesktopApi();
   if (!api?.reveal_in_finder) return;
   await api.reveal_in_finder();
+};
+
+/**
+ * Open an external URL (dictionary links).
+ *
+ * Desktop routes through the native bridge: WKWebView's JS `window.open()`
+ * never reaches pywebview's external-link handler (it only catches real
+ * `<a target="_blank">` activations), so `window.open` silently did nothing
+ * in the macOS app. Everywhere else it falls back to a normal new tab.
+ */
+export const openExternalUrl = (url: string): void => {
+  if (!url) return;
+  const api = getDesktopApi();
+  if (api?.open_external) {
+    void api.open_external(url);
+    return;
+  }
+  window.open(url, '_blank', 'noopener,noreferrer');
 };

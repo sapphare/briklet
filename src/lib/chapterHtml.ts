@@ -3,6 +3,23 @@ const esc = (s: string): string =>
   s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
 /**
+ * Plain text of ONE chapter, used as AI context (word translation, chat
+ * attachments). Block boundaries become spaces first, so sentences from
+ * neighbouring paragraphs do not run together into a fake sentence. Returns
+ * '' for empty markup; callers fall back to the whole text when needed.
+ */
+export const chapterPlainText = (html: string): string => {
+  if (!html) return '';
+  const spaced = html.replace(
+    /<\/(?:p|div|h[1-6]|li|section|article|blockquote|tr|td|th)>|<br\s*\/?>/gi,
+    ' ',
+  );
+  if (typeof DOMParser === 'undefined') return spaced.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  const doc = new DOMParser().parseFromString(spaced, 'text/html');
+  return (doc.body.textContent ?? '').replace(/\s+/g, ' ').trim();
+};
+
+/**
  * Wrap every word in chapter HTML with <span data-word data-display>,
  * preserving inline formatting so status colors + click handling work
  * exactly like the plain-text reader. Word spans get the `reader-word`

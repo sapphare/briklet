@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
 import { Check, ChevronDown, Search, X } from 'lucide-react';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
@@ -21,7 +22,6 @@ interface ParentWordPickerProps {
 /** Hard cap on rendered rows: the list is always filtered and bounded, never
     the whole vocabulary. */
 const MAX_RESULTS = 50;
-const SEARCH_PLACEHOLDER = 'Search your vocabulary...';
 
 export default function ParentWordPicker({
   value,
@@ -30,6 +30,7 @@ export default function ParentWordPicker({
   language,
   selfWord,
 }: ParentWordPickerProps) {
+  const { t } = useTranslation();
   const isDesktop = useIsDesktop();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -100,13 +101,13 @@ export default function ParentWordPicker({
     <button
       type="button"
       data-slot="parent-word-picker"
-      aria-label="Parent word"
+      aria-label={t('dialogs.parentAria')}
       className={cn(
         'flex h-10 w-full min-w-0 items-center gap-2 rounded-control border border-input bg-transparent px-3 text-left text-base outline-none transition-colors focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 md:text-sm dark:bg-input/30',
         !value && 'text-muted-foreground',
       )}
     >
-      <span className="min-w-0 flex-1 truncate">{value || 'Base form / lemma'}</span>
+      <span className="min-w-0 flex-1 truncate">{value || t('dialogs.baseForm')}</span>
       <ChevronDown className="h-4 w-4 shrink-0 text-muted-foreground" />
     </button>
   );
@@ -120,8 +121,8 @@ export default function ParentWordPicker({
         value={query}
         onChange={(e) => setQuery(e.target.value)}
         onKeyDown={handleSearchKeyDown}
-        placeholder={SEARCH_PLACEHOLDER}
-        aria-label={SEARCH_PLACEHOLDER}
+        placeholder={t('dialogs.searchVocabularyPlaceholder')}
+        aria-label={t('dialogs.searchVocabularyPlaceholder')}
         className="h-11 pl-9"
       />
     </div>
@@ -137,7 +138,7 @@ export default function ParentWordPicker({
           className="flex min-h-[44px] w-full items-center gap-2 rounded-lg px-3 py-2.5 text-left text-sm transition-colors hover:bg-muted"
         >
           <span className="min-w-0 flex-1 truncate">
-            Use “<span className="font-medium text-foreground">{customEntry}</span>”
+            {t('dialogs.useCustom', { word: customEntry })}
           </span>
         </button>
       )}
@@ -161,11 +162,11 @@ export default function ParentWordPicker({
         );
       })}
       {hasQuery && shown.length === 0 && !customEntry && (
-        <p className="px-3 py-3 text-sm text-muted-foreground">No matching words.</p>
+        <p className="px-3 py-3 text-sm text-muted-foreground">{t('dialogs.noMatchingWords')}</p>
       )}
       {!hasQuery && (
         <p className="px-3 py-3 text-sm text-muted-foreground">
-          Start typing to search your vocabulary.
+          {t('dialogs.startTyping')}
         </p>
       )}
     </>
@@ -189,7 +190,7 @@ export default function ParentWordPicker({
             onClick={() => pick('')}
           >
             <X className="h-3.5 w-3.5" />
-            Clear parent word
+            {t('dialogs.clearParent')}
           </Button>
         )}
       </PopoverContent>
@@ -199,14 +200,14 @@ export default function ParentWordPicker({
       <button
         type="button"
         data-slot="parent-word-picker"
-        aria-label="Parent word"
+        aria-label={t('dialogs.parentAria')}
         onClick={() => setOpen(true)}
         className={cn(
           'flex h-10 w-full min-w-0 items-center gap-2 rounded-control border border-input bg-transparent px-3 text-left text-base outline-none transition-colors focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 dark:bg-input/30',
           !value && 'text-muted-foreground',
         )}
       >
-        <span className="min-w-0 flex-1 truncate">{value || 'Base form / lemma'}</span>
+        <span className="min-w-0 flex-1 truncate">{value || t('dialogs.baseForm')}</span>
         <ChevronDown className="h-4 w-4 shrink-0 text-muted-foreground" />
       </button>
       <DialogContent
@@ -214,9 +215,9 @@ export default function ParentWordPicker({
         className="top-auto bottom-0 left-0 right-0 flex max-h-[85dvh] max-w-full translate-x-0 translate-y-0 flex-col gap-0 overflow-hidden rounded-b-none rounded-t-2xl p-0 sm:max-w-full"
       >
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-hairline px-4 py-3">
-          <DialogTitle className="text-base font-semibold tracking-tight-apple">Parent word</DialogTitle>
+          <DialogTitle className="text-base font-semibold tracking-tight-apple">{t('dialogs.parentPickerTitle')}</DialogTitle>
           <DialogClose asChild>
-            <Button variant="ghost" size="icon-sm" aria-label="Close parent word picker">
+            <Button variant="ghost" size="icon-sm" aria-label={t('dialogs.closeParentPickerAria')}>
               <X className="h-4 w-4" />
             </Button>
           </DialogClose>
@@ -233,7 +234,7 @@ export default function ParentWordPicker({
               onClick={() => pick('')}
             >
               <X className="h-3.5 w-3.5" />
-              Clear parent word
+              {t('dialogs.clearParent')}
             </Button>
           </div>
         )}

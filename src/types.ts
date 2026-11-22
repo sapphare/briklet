@@ -36,6 +36,7 @@ export type DoubleTapAction =
   | 'known'
   | 'annotate'
   | 'dictionary'
+  | 'ai-translate'
   | 'none';
 
 export interface WordAnnotation {
@@ -102,6 +103,14 @@ export interface ReadingProgress {
   updatedAt: number;
 }
 
+/**
+ * Interface (chrome) locale — the language the app's own UI is shown in.
+ * NOT a content language: LanguageConfig / homeLanguage describe the languages
+ * the user is learning, and content is never translated. Shipped set lives in
+ * src/i18n (SUPPORTED_UI_LOCALES); unsupported codes fall back to English.
+ */
+export type UiLocale = 'en' | 'ru' | 'es' | 'fr' | 'de' | 'fa' | 'ar' | 'it';
+
 export interface LanguageConfig {
   id: string;
   name: string;
@@ -109,6 +118,7 @@ export interface LanguageConfig {
 }
 
 export interface AppSettings {
+  ai: AiSettings;
   fontSize: number;
   lineHeight: number;
   useBookFont: boolean; // apply the book's embedded font in the chapter reader when one exists
@@ -126,16 +136,110 @@ export interface AppSettings {
       the lemma stays in storage (providing the family translation) but is
       not listed/reviewed separately from its inflected forms. */
   hideParentWords: boolean;
+  /** Default language for new texts, new vocabulary entries, and new reading
+      sessions — set from Settings so it persists and is independent of the
+      per-screen list filters. Falls back to the first configured language
+      (or 'en') when unset. */
+  homeLanguage?: string;
+  /** Interface locale (i18next). Unset on a fresh install → the browser
+      language is used; migrations stamp existing states with 'en'. */
+  uiLocale?: UiLocale;
+}
+
+export type StreakAction =
+  | 'review_session'
+  | 'review_card'
+  | 'reading'
+  | 'annotate'
+  | 'add_word';
+
+export interface StreakData {
+  current: number;
+  longest: number;
+  lastActiveDate: string;
+  history: string[];
+  freezeAvailable: boolean;
+}
+
+export interface XpEvent {
+  timestamp: number;
+  amount: number;
+  source: 'review' | 'reading' | 'annotate' | 'add_word' | 'streak_bonus' | 'achievement';
+  description: string;
+}
+
+export interface XpData {
+  total: number;
+  level: number;
+  currentLevelXp: number;
+  nextLevelXp: number;
+  history: XpEvent[];
+}
+
+export interface AchievementData {
+  unlocked: string[];
+  progress: Record<string, number>;
+}
+
+export interface DailyGoal {
+  type: 'review_cards' | 'reading_minutes' | 'words_learned' | 'xp_earned';
+  target: number;
+  current: number;
+  date: string;
+  completed: boolean;
+}
+
+export interface WeeklyGoal {
+  type: 'review_cards' | 'reading_minutes' | 'words_learned' | 'xp_earned';
+  target: number;
+  current: number;
+  weekStart: string;
+  completed: boolean;
+}
+
+export interface GoalsData {
+  daily: DailyGoal;
+  weekly: WeeklyGoal;
+}
+
+export interface GamificationSettings {
+  enabled: boolean;
+  streakActions: StreakAction[];
+  streakFreeze: boolean;
+  dailyGoal: { type: DailyGoal['type']; target: number };
+  weeklyGoal: { type: WeeklyGoal['type']; target: number };
+  notifications: boolean;
+}
+
+export interface GamificationState {
+  streak: StreakData;
+  xp: XpData;
+  achievements: AchievementData;
+  goals: GoalsData;
+  settings: GamificationSettings;
+}
+
+export interface AiSettings {
+  enabled: boolean;
+  mode: 'own-key' | 'managed';
+  provider: 'openrouter' | 'anthropic';
+  openRouterModel: string;
+  anthropicModel: string;
+  /** Language id AI translations are produced in (one of the user's configured
+      languages). Defaults to homeLanguage, else 'en'. Not the UI locale. */
+  translationTarget: string;
+  dailyBudget?: number;
 }
 
 export interface AppState {
   /** Schema version of this state — see src/lib/migrations.ts. Missing = v1. */
   schemaVersion?: number;
   texts: TextContent[];
-  vocabulary: Record<string, WordAnnotation>; // key is word.toLowerCase() + language
+  vocabulary: Record<string, WordAnnotation>;
   languages: LanguageConfig[];
   settings: AppSettings;
   /** Persisted per-screen list filters (not transient UI state). */
   preferences: ViewPreferences;
-  readingProgress: Record<string, ReadingProgress>; // textId → last position
+  readingProgress: Record<string, ReadingProgress>;
+  gamification: GamificationState;
 }

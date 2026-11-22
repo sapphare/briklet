@@ -28,13 +28,13 @@ const home = (args) => deriveHomeData({ texts: [], vocabulary: {}, languages: la
 // greetingFor uses the LOCAL hour — build timestamps from local Date objects so
 // the assertion is timezone-independent.
 const atHour = h => new Date(2026, 0, 1, h, 0, 0).getTime();
-assert(greetingFor(atHour(6)) === 'Good morning', '6am → Good morning');
-assert(greetingFor(atHour(11)) === 'Good morning', '11am → Good morning');
-assert(greetingFor(atHour(12)) === 'Good afternoon', 'noon → Good afternoon');
-assert(greetingFor(atHour(16)) === 'Good afternoon', '4pm → Good afternoon');
-assert(greetingFor(atHour(19)) === 'Good evening', '7pm → Good evening');
-assert(greetingFor(atHour(23)) === 'Good night', '11pm → Good night');
-assert(greetingFor(atHour(3)) === 'Good night', '3am → Good night');
+assert(greetingFor(atHour(6)) === 'morning', '6am → morning');
+assert(greetingFor(atHour(11)) === 'morning', '11am → morning');
+assert(greetingFor(atHour(12)) === 'afternoon', 'noon → afternoon');
+assert(greetingFor(atHour(16)) === 'afternoon', '4pm → afternoon');
+assert(greetingFor(atHour(19)) === 'evening', '7pm → evening');
+assert(greetingFor(atHour(23)) === 'night', '11pm → night');
+assert(greetingFor(atHour(3)) === 'night', '3am → night');
 
 // --- empty state (no texts) -------------------------------------------------
 {

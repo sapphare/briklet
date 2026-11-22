@@ -19,12 +19,19 @@ import { Button } from './components/ui/button';
 import { ScrollArea } from './components/ui/scroll-area';
 import { cn } from './lib/utils';
 import { downloadBackup, getLastBackupTime } from './lib/backup';
+import { subscribeGamificationNotifications } from './lib/gamification';
 import { isDesktop } from './lib/storage';
 import { isDue } from './lib/srs';
 import { parentWordKeys } from './lib/vocab';
 import { motion, AnimatePresence } from 'motion/react';
 import { App as NativeApp } from '@capacitor/app';
 import { Capacitor } from '@capacitor/core';
+
+// Chat button — floating action button for the upcoming chat feature.
+import ChatButton from './components/ChatButton';
+import { LocaleProvider } from './components/LocaleProvider';
+import { useTranslation } from 'react-i18next';
+import i18n from './i18n';
 
 // Views
 import HomeView from './views/HomeView';
@@ -56,6 +63,23 @@ export function useToast() {
   return context;
 }
 
+/**
+ * Bridges AppContext's gamification milestones to the toast layer. It lives
+ * INSIDE ToastProvider (AppContext cannot call useToast directly) and just
+ * subscribes to the plain descriptors gamification.ts emits.
+ */
+function GamificationToaster() {
+  const { addToast } = useToast();
+  const { t } = useTranslation();
+  useEffect(() => subscribeGamificationNotifications(({ key, params, type }) => {
+    const resolvedParams = params && typeof params.nameKey === 'string'
+      ? { ...params, name: t(params.nameKey) }
+      : params;
+    addToast(t(key, resolvedParams), type);
+  }), [addToast, t]);
+  return null;
+}
+
 function ToastProvider({ children }: { children: React.ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([]);
 
@@ -69,6 +93,7 @@ function ToastProvider({ children }: { children: React.ReactNode }) {
 
   return (
     <ToastContext.Provider value={{ addToast }}>
+      <GamificationToaster />
       {children}
       {/* Toast Container */}
       <div className="fixed bottom-6 right-6 z-[100] flex flex-col gap-2">
@@ -152,14 +177,15 @@ function DueBadge({ count, placement = 'inline', inverted = false }: { count: nu
 function CommandPalette({ open, onClose, onNavigate, onOpenText }: CommandPaletteProps) {
   const [query, setQuery] = useState('');
   const { texts } = useApp();
-  
+  const { t } = useTranslation();
+
   const navItems = [
-    { id: 'home' as View, label: 'Home', icon: HomeIcon },
-    { id: 'library' as View, label: 'Library', icon: Library },
-    { id: 'review' as View, label: 'Review', icon: Brain },
-    { id: 'vocabulary' as View, label: 'Vocabulary', icon: Table },
-    { id: 'stats' as View, label: 'Statistics', icon: BarChart3 },
-    { id: 'settings' as View, label: 'Settings', icon: SettingsIcon },
+    { id: 'home' as View, label: t('nav.home'), icon: HomeIcon },
+    { id: 'library' as View, label: t('nav.library'), icon: Library },
+    { id: 'review' as View, label: t('nav.review'), icon: Brain },
+    { id: 'vocabulary' as View, label: t('nav.vocabulary'), icon: Table },
+    { id: 'stats' as View, label: t('nav.statistics'), icon: BarChart3 },
+    { id: 'settings' as View, label: t('nav.settings'), icon: SettingsIcon },
   ];
 
   const filteredItems = navItems.filter(item => 
@@ -197,7 +223,7 @@ function CommandPalette({ open, onClose, onNavigate, onOpenText }: CommandPalett
             <input
               autoFocus
               type="text"
-              placeholder="Type a command or search..."
+              placeholder={t('app.searchPalettePlaceholder')}
               className="flex-1 bg-transparent text-lg outline-none placeholder:text-muted-foreground"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
@@ -223,7 +249,7 @@ function CommandPalette({ open, onClose, onNavigate, onOpenText }: CommandPalett
           <div className="max-h-[300px] overflow-auto p-2">
             {filteredItems.length > 0 && (
               <div className="mb-2">
-                <p className="text-xs text-muted-foreground px-3 py-2 font-medium">Navigation</p>
+                <p className="text-xs text-muted-foreground px-3 py-2 font-medium">{t('app.paletteNavigation')}</p>
                 {filteredItems.map(item => (
                   <button
                     key={item.id}
@@ -242,7 +268,7 @@ function CommandPalette({ open, onClose, onNavigate, onOpenText }: CommandPalett
             
             {filteredTexts.length > 0 && (
               <div>
-                <p className="text-xs text-muted-foreground px-3 py-2 font-medium">Texts</p>
+                <p className="text-xs text-muted-foreground px-3 py-2 font-medium">{t('app.paletteTexts')}</p>
                 {filteredTexts.map(text => (
                   <button
                     key={text.id}
@@ -263,7 +289,7 @@ function CommandPalette({ open, onClose, onNavigate, onOpenText }: CommandPalett
             )}
             
             {filteredItems.length === 0 && filteredTexts.length === 0 && (
-              <p className="text-center text-muted-foreground py-8">No results found</p>
+              <p className="text-center text-muted-foreground py-8">{t('app.noResults')}</p>
             )}
           </div>
         </motion.div>
@@ -297,12 +323,12 @@ class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoundarySta
     if (this.state.hasError) {
       return (
         <div className="flex h-screen flex-col items-center justify-center gap-4 bg-background text-foreground px-6">
-          <h1 className="text-xl font-semibold tracking-tight-apple">Something went wrong</h1>
+          <h1 className="text-xl font-semibold tracking-tight-apple">{i18n.t('app.errorTitle')}</h1>
           <p className="text-sm text-muted-foreground max-w-sm text-center">
-            Briklet hit an unexpected error. Reload to continue — your data is saved locally.
+            {i18n.t('app.errorBody')}
           </p>
           <Button variant="outline" onClick={() => window.location.reload()}>
-            Reload
+            {i18n.t('common.reload')}
           </Button>
         </div>
       );
@@ -324,8 +350,9 @@ function AppContent() {
   const [libraryAction, setLibraryAction] = useState<'add' | 'import' | null>(null);
   const contentViewportRef = useRef<HTMLDivElement>(null);
   const { theme, setTheme } = useTheme();
-  const { texts, vocabulary, languages, settings, updateSettings } = useApp();
+  const { texts, vocabulary, languages, settings, gamification, updateSettings } = useApp();
   const { addToast } = useToast();
+  const { t } = useTranslation();
   const dueCount = useDueCount();
 
   // The app has no router, so view changes are mirrored into real History
@@ -505,20 +532,24 @@ function AppContent() {
     if (Date.now() - getLastBackupTime() < DAY_MS) return;
 
     const timer = setTimeout(() => {
-      downloadBackup({ texts, vocabulary, languages, settings });
-      addToast('Daily backup saved to your Downloads folder 💾', 'info');
+      downloadBackup({ texts, vocabulary, languages, settings, gamification });
+      addToast(t('toasts.dailyBackup'), 'info');
     }, 8000);
 
     return () => clearTimeout(timer);
+    // gamification is intentionally omitted from deps: it changes on every
+    // review/save and would keep resetting the 8s timer; a slightly stale
+    // snapshot in the daily backup is harmless.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [texts, vocabulary, languages, settings, addToast]);
 
   const navItems = [
-    { id: 'home', label: 'Home', icon: HomeIcon },
-    { id: 'library', label: 'Library', icon: Library },
-    { id: 'review', label: 'Review', icon: Brain },
-    { id: 'vocabulary', label: 'Vocabulary', icon: Table },
-    { id: 'stats', label: 'Statistics', icon: BarChart3 },
-    { id: 'settings', label: 'Settings', icon: SettingsIcon },
+    { id: 'home', label: t('nav.home'), icon: HomeIcon },
+    { id: 'library', label: t('nav.library'), icon: Library },
+    { id: 'review', label: t('nav.review'), icon: Brain },
+    { id: 'vocabulary', label: t('nav.vocabulary'), icon: Table },
+    { id: 'stats', label: t('nav.statistics'), icon: BarChart3 },
+    { id: 'settings', label: t('nav.settings'), icon: SettingsIcon },
   ];
 
   // Mobile bottom tab bar — the five main destinations. Settings stays out
@@ -550,23 +581,25 @@ function AppContent() {
         return (
           <LibraryView
             onOpenText={handleOpenText}
+            onConfigureAi={() => go('settings')}
             autoOpenAdd={libraryAction === 'add'}
             autoPickImport={libraryAction === 'import'}
           />
         );
       case 'reading':
         return openText ? (
-          <ReadingView textId={openText.id} onBack={goBack} />
+          <ReadingView onConfigureAi={() => go('settings')} textId={openText.id} onBack={goBack} />
         ) : (
-          <LibraryView onOpenText={handleOpenText} />
+          <LibraryView onOpenText={handleOpenText} onConfigureAi={() => go('settings')} />
         );
       case 'vocabulary':
-        return <VocabularyView />;
+        return <VocabularyView onConfigureAi={() => go('settings')} />;
       case 'review':
         return (
           <ReviewView
             autoStartKey={reviewAutoStartKey}
             onReviewingChange={setIsReviewSessionActive}
+            onConfigureAi={() => go('settings')}
           />
         );
       case 'stats':
@@ -606,7 +639,7 @@ function AppContent() {
               "group p-6 flex items-center gap-3 border-b border-hairline w-full cursor-pointer text-left select-none",
               settings.sidebarCollapsed && "md:justify-center md:px-0"
             )}
-            aria-label="Go to Home"
+            aria-label={t('app.goHome')}
           >
             {/* Brick mark. Both bricks live in one fixed-size container whose
                 bounds ARE the canonical logo, so the mark (28px tall ≈ 1.4×
@@ -621,7 +654,7 @@ function AppContent() {
             </span>
             <span className={cn("flex min-w-0 flex-col", settings.sidebarCollapsed && "md:hidden")}>
               <h1 className="font-heading text-xl font-black uppercase leading-none tracking-tight">Briklet</h1>
-              <span className="mt-1 font-mono text-[8px] font-bold uppercase tracking-[0.3em] text-primary/80">Linguistic Lab</span>
+              <span className="mt-1 font-mono text-[8px] font-bold uppercase tracking-[0.3em] text-primary/80">{t('app.tagline')}</span>
             </span>
           </button>
 
@@ -634,7 +667,7 @@ function AppContent() {
                     key={item.id}
                     variant={active ? 'secondary' : 'ghost'}
                     aria-label={item.id === 'review' && dueCount > 0
-                      ? `Review, ${dueCount} card${dueCount === 1 ? '' : 's'} due`
+                      ? t('app.reviewAria', { count: dueCount })
                       : item.label}
                     className={cn(
                       "w-full justify-start gap-3 relative font-heading text-xs font-bold uppercase tracking-wider",
@@ -658,7 +691,7 @@ function AppContent() {
           <div className={cn("border-t border-hairline p-4", settings.sidebarCollapsed && "md:hidden")}>
             <div className="flex items-center justify-between rounded-control border border-hairline bg-muted/40 px-3 py-2">
               <div className="flex flex-col">
-                <span className="font-mono text-[7px] font-bold uppercase tracking-widest text-muted-foreground">Briklet Core</span>
+                <span className="font-mono text-[7px] font-bold uppercase tracking-widest text-muted-foreground">{t('app.core')}</span>
                 <span className="font-mono text-[9px] font-bold uppercase tracking-wider text-primary">v1.0.0</span>
               </div>
               <span className="h-2 w-2 rounded-full bg-green-500" aria-hidden="true" />
@@ -678,14 +711,14 @@ function AppContent() {
               variant="ghost"
               size="icon"
               className="hidden md:inline-flex"
-              aria-label={settings.sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+              aria-label={settings.sidebarCollapsed ? t('app.expandSidebar') : t('app.collapseSidebar')}
               onClick={() => updateSettings({ sidebarCollapsed: !settings.sidebarCollapsed })}
             >
               <Menu className="h-5 w-5" />
             </Button>
             <span className="hidden h-2 w-2 shrink-0 rounded-full bg-primary animate-pulse md:inline-block" aria-hidden="true" />
             <h2 className="font-heading text-xs font-bold text-foreground/80 uppercase tracking-wider">
-              {navItems.find(i => i.id === currentView)?.label || 'Reading'}
+              {navItems.find(i => i.id === currentView)?.label || t('nav.reading')}
             </h2>
           </div>
           
@@ -697,7 +730,7 @@ function AppContent() {
               onClick={() => setIsCommandOpen(true)}
             >
               <Search className="h-4 w-4" />
-              <span className="text-sm">Search...</span>
+              <span className="text-sm">{t('app.search')}</span>
               <kbd className="text-[10px] bg-muted px-1.5 py-0.5 rounded ml-4">⌘K</kbd>
             </Button>
 
@@ -706,8 +739,8 @@ function AppContent() {
             <Button
               variant={currentView === 'settings' ? 'secondary' : 'ghost'}
               size="icon"
-              className="md:hidden h-9 w-9"
-              aria-label="Settings"
+              className="md:hidden h-11 w-11"
+              aria-label={t('nav.settings')}
               onClick={() => go('settings')}
             >
               <SettingsIcon className="h-4 w-4" />
@@ -718,11 +751,11 @@ function AppContent() {
               variant="ghost" 
               size="icon"
               onClick={toggleTheme}
-              className="h-9 w-9"
+              className="h-11 w-11 md:h-9 md:w-9"
             >
               <Sun className="h-4 w-4 rotate-0 scale-100 transition-all dark:-rotate-90 dark:scale-0" />
               <Moon className="absolute h-4 w-4 rotate-90 scale-0 transition-all dark:rotate-0 dark:scale-100" />
-              <span className="sr-only">Toggle theme</span>
+              <span className="sr-only">{t('app.toggleTheme')}</span>
             </Button>
           </div>
         </header>}
@@ -754,6 +787,10 @@ function AppContent() {
         </div>
       </main>
 
+      {/* Floating chat button — outside the focused reader/review surface so
+          it stays reachable from every non-focused view. */}
+      {!isFocusedSurface && <ChatButton onConfigure={() => go('settings')} />}
+
       {/* Mobile bottom tab bar — replaces the left drawer below md. The five
           main destinations (Settings lives in the header); hidden while
           reading, since the reader is a focused surface with its own Back. */}
@@ -767,19 +804,19 @@ function AppContent() {
                 key={item.id}
                 type="button"
                 aria-label={item.id === 'review' && dueCount > 0
-                  ? `Review, ${dueCount} card${dueCount === 1 ? '' : 's'} due`
+                  ? t('app.reviewAria', { count: dueCount })
                   : item.label}
                 aria-current={active ? 'page' : undefined}
                 onClick={() => go(item.id as View)}
                 className={cn(
-                  "relative flex min-h-[58px] touch-manipulation flex-col items-center justify-center gap-1 rounded-[22px] px-0.5 py-1.5 text-[11px] font-medium transition-[transform,color,background-color,box-shadow] duration-200 select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary/60 active:scale-[0.96]",
+                  "relative flex min-h-[60px] touch-manipulation flex-col items-center justify-center gap-1 rounded-[22px] px-0.5 py-1.5 text-[11px] font-medium transition-[transform,color,background-color,box-shadow] duration-200 select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary/60 active:scale-[0.96]",
                   active
                     ? "-translate-y-1 border border-hairline bg-muted text-primary brick-shadow-sm"
                     : "text-muted-foreground hover:bg-background/35 hover:text-foreground",
                 )}
               >
                 <span className="relative">
-                  <item.icon className="h-[22px] w-[22px]" />
+                  <item.icon className="h-5 w-5" />
                   {item.id === 'review' && <DueBadge count={dueCount} placement="icon" />}
                 </span>
                 <span className="leading-none">{item.label}</span>
@@ -797,6 +834,7 @@ export default function App() {
   return (
     <ThemeProvider defaultTheme="system" storageKey="briklet-theme">
       <AppProvider>
+        <LocaleProvider>
         <TooltipProvider>
           <ToastProvider>
             <ErrorBoundary>
@@ -804,6 +842,7 @@ export default function App() {
             </ErrorBoundary>
           </ToastProvider>
         </TooltipProvider>
+        </LocaleProvider>
       </AppProvider>
     </ThemeProvider>
   );

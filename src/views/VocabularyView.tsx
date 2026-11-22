@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useMemo, useState } from 'react';
+import { useTranslation } from 'react-i18next';
 import { useApp } from '../context/AppContext';
 import { useToast } from '../App';
 import { 
@@ -41,6 +42,7 @@ import {  Search,
   ExternalLink,
   Globe,
   Plus,
+  Sparkles,
   CornerDownRight,
   Tag,
   Pencil
@@ -51,10 +53,12 @@ import { Label } from '../components/ui/label';
 import { cn } from '../lib/utils';
 import { WordAnnotation, LearningStatus } from '../types';
 import { format } from 'date-fns';
-import { statusColors, statusLabels, statusDotColors } from '../lib/status';
+import { dateFnsLocale } from '../lib/intlFormat';
+import { statusColors, statusLabelKey, statusDotColors } from '../lib/status';
 import { isPhrase } from '../lib/phrases';
 import { resolveTranslation, parentWordKeys } from '../lib/vocab';
 import { isRtlLanguage } from '../lib/rtl';
+import AiCardsDialog from '../components/AiCardsDialog';
 import PageHeader from '../components/PageHeader';
 import PageLayout from '../components/PageLayout';
 import { useIsDesktop } from '../components/useIsDesktop';
@@ -90,20 +94,21 @@ const PAGE_SIZE = 50;
 function RowActions({ item, onEdit }: { item: WordAnnotation; onEdit: (item: WordAnnotation) => void }) {
   const { languages, deleteWord } = useApp();
   const { addToast } = useToast();
+  const { t } = useTranslation();
   const lang = languages.find(l => l.id === item.language);
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button variant="ghost" size="icon" className="h-9 w-9 md:h-8 md:w-8">
+        <Button variant="ghost" size="icon" className="h-9 w-9 md:h-8 md:w-8" aria-label={t('vocab.actionsFor', { word: item.word })}>
           <MoreHorizontal className="h-4 w-4" />
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end">
         <DropdownMenuGroup>
-          <DropdownMenuLabel>Actions</DropdownMenuLabel>
+          <DropdownMenuLabel>{t('vocab.actions')}</DropdownMenuLabel>
           <DropdownMenuItem onClick={() => onEdit(item)}>
             <Pencil className="h-4 w-4 mr-2" />
-            Edit
+            {t('common.edit')}
           </DropdownMenuItem>
           <DropdownMenuItem onClick={() => {
             if (lang?.dictionaryUrlTemplate) {
@@ -111,15 +116,15 @@ function RowActions({ item, onEdit }: { item: WordAnnotation; onEdit: (item: Wor
             }
           }}>
             <ExternalLink className="h-4 w-4 mr-2" />
-            Dictionary
+            {t('common.dictionary')}
           </DropdownMenuItem>
           <DropdownMenuSeparator />
           <DropdownMenuItem className="text-destructive" onClick={() => {
             deleteWord(item.word, item.language);
-            addToast('Word deleted', 'info');
+            addToast(t('toasts.wordDeleted'), 'info');
           }}>
             <Trash2 className="h-4 w-4 mr-2" />
-            Delete
+            {t('common.delete')}
           </DropdownMenuItem>
         </DropdownMenuGroup>
       </DropdownMenuContent>
@@ -133,12 +138,13 @@ function RowActions({ item, onEdit }: { item: WordAnnotation; onEdit: (item: Wor
  * neutral dot instead of a "New" badge.
  */
 function StatusBadge({ status }: { status: LearningStatus }) {
+  const { t } = useTranslation();
   if (status === 'new') {
     return <span className={cn("h-2 w-2 rounded-full", statusDotColors['new'])} />;
   }
   return (
     <Badge variant="secondary" className={cn("font-normal rounded-full", statusColors[status])}>
-      {statusLabels[status]}
+      {t(`common.status.${statusLabelKey[status]}`)}
     </Badge>
   );
 }
@@ -165,11 +171,18 @@ function SortButton({ label, sortKey, sortConfig, onSort }: {
   );
 }
 
-export default function VocabularyView() {
+interface VocabularyViewProps {
+  /** Opens AI settings from the card-drafting dialog's setup notice. */
+  onConfigureAi?: () => void;
+}
+
+export default function VocabularyView({ onConfigureAi }: VocabularyViewProps = {}) {
   const { vocabulary, languages, texts, saveWord, settings, updateSettings, preferences, updatePreferences } = useApp();
   const { addToast } = useToast();
+  const { t, i18n } = useTranslation();
   // Transient: search text is deliberately NOT persisted.
   const [searchQuery, setSearchQuery] = useState('');
+  const [isCardsOpen, setIsCardsOpen] = useState(false);
   // Persisted, screen-specific filters (Vocabulary keeps its own language and
   // status even while Library remembers a different language).
   const langFilter = safeLanguageFilter(preferences.vocabularyLanguage, languages);
@@ -288,7 +301,7 @@ export default function VocabularyView() {
     const translation = newEntry.translation.trim();
     if (!word || !translation) return;
     saveWord(word, newEntry.language, { translation, status: 'new' });
-    addToast(`Added "${word}"`);
+    addToast(t('toasts.wordAdded', { word }));
     setNewEntry({ word: '', language: languages[0]?.id || 'en', translation: '' });
     setIsAddDialogOpen(false);
   };
@@ -327,24 +340,28 @@ export default function VocabularyView() {
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
-    addToast(`Exported ${filteredVocab.length} words to CSV`);
+    addToast(t('toasts.exportedCsv', { count: filteredVocab.length }));
   };
 
   return (
     <PageLayout>
       <PageHeader
         icon={TableIcon}
-        title="Vocabulary"
-        subtitle="Search, organize, and export your saved words and phrases."
+        title={t('vocab.title')}
+        subtitle={t('vocab.subtitle')}
         actions={(
           <>
             <Button variant="outline" className="gap-2" onClick={() => setIsAddDialogOpen(true)}>
               <Plus className="h-4 w-4" />
-              Add Word / Phrase
+              {t('vocab.addWord')}
+            </Button>
+            <Button variant="outline" className="gap-2" onClick={() => setIsCardsOpen(true)}>
+              <Sparkles className="h-4 w-4" />
+              {t('vocab.generateCardsWithAi')}
             </Button>
             <Button className="gap-2" onClick={exportToAnki}>
               <Download className="h-4 w-4" />
-              Export to Anki
+              {t('vocab.exportAnki')}
             </Button>
           </>
         )}
@@ -367,7 +384,7 @@ export default function VocabularyView() {
             <div className="relative w-full md:w-72">
               <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
               <Input 
-                placeholder="Search vocabulary..." 
+                placeholder={t('vocab.searchPlaceholder')}
                 className="pl-10"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
@@ -381,12 +398,12 @@ export default function VocabularyView() {
                   {/* Content-sized on desktop (min-width keeps a floor) so a
                       long label like "All Languages" never overflows the
                       trigger; on mobile it fills its flex half. */}
-                  <SelectTrigger aria-label="Vocabulary language filter" className="w-full md:min-w-[168px]">
+                  <SelectTrigger aria-label={t('vocab.languageFilterAria')} className="w-full md:min-w-[168px]">
                     <Globe className="h-4 w-4" />
-                    <SelectValue placeholder="Language" />
+                    <SelectValue placeholder={t('common.language')} />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="all">All Languages</SelectItem>
+                    <SelectItem value="all">{t('common.allLanguages')}</SelectItem>
                     {languages.map(l => (
                       <SelectItem key={l.id} value={l.id}>{l.name}</SelectItem>
                     ))}
@@ -395,17 +412,17 @@ export default function VocabularyView() {
               </div>
               <div className="flex-1 md:flex-none min-w-0">
                 <Select value={statusFilter} onValueChange={(val) => setStatusFilter(val ?? 'all')}>
-                  <SelectTrigger aria-label="Vocabulary status filter" className="w-full md:min-w-[168px]">
+                  <SelectTrigger aria-label={t('vocab.statusFilterAria')} className="w-full md:min-w-[168px]">
                     <Filter className="h-4 w-4" />
-                    <SelectValue placeholder="Status" />
+                    <SelectValue placeholder={t('vocab.columnStatus')} />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="all">All Statuses</SelectItem>
-                    <SelectItem value="learning-1">Familiar</SelectItem>
-                    <SelectItem value="learning-2">Learning</SelectItem>
-                    <SelectItem value="learning-3">Solid</SelectItem>
-                    <SelectItem value="known">Known</SelectItem>
-                    <SelectItem value="ignore">Ignore</SelectItem>
+                    <SelectItem value="all">{t('common.allStatuses')}</SelectItem>
+                    <SelectItem value="learning-1">{t('common.status.learning1')}</SelectItem>
+                    <SelectItem value="learning-2">{t('common.status.learning2')}</SelectItem>
+                    <SelectItem value="learning-3">{t('common.status.learning3')}</SelectItem>
+                    <SelectItem value="known">{t('common.status.known')}</SelectItem>
+                    <SelectItem value="ignore">{t('common.status.ignore')}</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
@@ -416,18 +433,22 @@ export default function VocabularyView() {
           <div className="flex md:hidden items-center gap-2">
             <Button variant="outline" className="flex-1 gap-2" onClick={() => setIsAddDialogOpen(true)}>
               <Plus className="h-4 w-4" />
-              Add Word / Phrase
+              {t('vocab.addWord')}
             </Button>
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <Button variant="outline" size="icon" className="h-11 w-11 rounded-full">
+                <Button variant="outline" size="icon" className="h-11 w-11 rounded-full" aria-label={t('vocab.moreActions')}>
                   <MoreHorizontal className="h-4 w-4" />
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
+                <DropdownMenuItem className="min-h-11" onClick={() => setIsCardsOpen(true)}>
+                  <Sparkles className="h-4 w-4 mr-2" />
+                  {t('vocab.generateCardsWithAi')}
+                </DropdownMenuItem>
                 <DropdownMenuItem onClick={exportToAnki}>
                   <Download className="h-4 w-4 mr-2" />
-                  Export to Anki (CSV)
+                  {t('vocab.exportAnkiCsv')}
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
@@ -437,11 +458,11 @@ export default function VocabularyView() {
 
         <div className="flex flex-wrap items-center gap-x-6 gap-y-3 border-t border-border/60 pt-4">
           <div className="flex items-center gap-2">
-            <Label htmlFor="show-ignored" className="text-sm font-medium cursor-pointer">Show Ignored</Label>
+            <Label htmlFor="show-ignored" className="text-sm font-medium cursor-pointer">{t('vocab.showIgnored')}</Label>
             <Switch id="show-ignored" checked={showIgnored} onCheckedChange={setShowIgnored} />
           </div>
           <div className="flex items-center gap-2">
-            <Label htmlFor="hide-parent-words" className="text-sm font-medium cursor-pointer">Hide Parent Words</Label>
+            <Label htmlFor="hide-parent-words" className="text-sm font-medium cursor-pointer">{t('vocab.hideParentWords')}</Label>
             <Switch
               id="hide-parent-words"
               checked={settings.hideParentWords}
@@ -454,25 +475,25 @@ export default function VocabularyView() {
       {/* 3. Vocabulary summary — desktop strip (card) / mobile compact wrapped row (no card) */}
       <div className="hidden flex-wrap items-center gap-x-4 gap-y-2 rounded-xl border border-border/70 bg-card px-5 py-3 md:flex">
         <div className="flex items-baseline gap-2">
-          <span className="text-sm text-muted-foreground">Total Words</span>
+          <span className="text-sm text-muted-foreground">{t('vocab.totalWords')}</span>
           <span className="text-sm font-semibold">{summary.total}</span>
         </div>
         <span className="h-4 w-px bg-border/60" aria-hidden />
         <div className="flex items-center gap-2">
           <span className={cn("h-2 w-2 rounded-full", statusDotColors['learning-1'])} />
-          <span className="text-sm text-muted-foreground">Learning</span>
+          <span className="text-sm text-muted-foreground">{t('vocab.learning')}</span>
           <span className="text-sm font-semibold">{summary.learning}</span>
         </div>
         <span className="h-4 w-px bg-border/60" aria-hidden />
         <div className="flex items-center gap-2">
           <span className={cn("h-2 w-2 rounded-full", statusDotColors['known'])} />
-          <span className="text-sm text-muted-foreground">Known</span>
+          <span className="text-sm text-muted-foreground">{t('vocab.known')}</span>
           <span className="text-sm font-semibold">{summary.known}</span>
         </div>
         <span className="h-4 w-px bg-border/60" aria-hidden />
         <div className="flex items-center gap-2">
           <EyeOff className="h-3.5 w-3.5 text-muted-foreground" />
-          <span className="text-sm text-muted-foreground">Ignored</span>
+          <span className="text-sm text-muted-foreground">{t('vocab.ignored')}</span>
           <span className="text-sm font-semibold">{summary.ignored}</span>
         </div>
       </div>
@@ -481,17 +502,17 @@ export default function VocabularyView() {
       <div className="md:hidden flex flex-wrap items-center gap-x-4 gap-y-1.5 text-sm">
         <span className="text-foreground">
           <span className="font-semibold">{summary.total}</span>{' '}
-          <span className="text-muted-foreground">words</span>
+          <span className="text-muted-foreground">{t('vocab.wordsLabel', { count: summary.total })}</span>
         </span>
         <span className="flex items-center gap-1.5">
           <span className={cn("h-2 w-2 rounded-full", statusDotColors['learning-1'])} />
           <span className="font-semibold">{summary.learning}</span>
-          <span className="text-muted-foreground">learning</span>
+          <span className="text-muted-foreground">{t('vocab.learning').toLocaleLowerCase(i18n.resolvedLanguage)}</span>
         </span>
         <span className="flex items-center gap-1.5">
           <span className={cn("h-2 w-2 rounded-full", statusDotColors['known'])} />
           <span className="font-semibold">{summary.known}</span>
-          <span className="text-muted-foreground">known</span>
+          <span className="text-muted-foreground">{t('vocab.known').toLocaleLowerCase(i18n.resolvedLanguage)}</span>
         </span>
       </div>
 
@@ -499,18 +520,17 @@ export default function VocabularyView() {
       <Dialog open={isAddDialogOpen} onOpenChange={setIsAddDialogOpen}>
         <DialogContent className="sm:max-w-[460px]">
           <DialogHeader>
-            <DialogTitle className="text-2xl font-semibold tracking-tight-apple">Add Word / Phrase</DialogTitle>
+            <DialogTitle className="text-2xl font-semibold tracking-tight-apple">{t('vocab.addEntryTitle')}</DialogTitle>
             <DialogDescription className="text-base">
-              Enter a single word or a multi-word phrase (e.g. "vor allem", "look up") — it's
-              saved as one vocabulary entry with its own status, review schedule, and Anki row.
+              {t('vocab.addEntryDesc')}
             </DialogDescription>
           </DialogHeader>
           <div className="grid gap-4 py-4">
             <div className="grid gap-2">
-              <Label htmlFor="new-word" className="text-sm font-medium">Word / Phrase</Label>
+              <Label htmlFor="new-word" className="text-sm font-medium">{t('vocab.wordPhraseLabel')}</Label>
               <Input
                 id="new-word"
-                placeholder="e.g. vor allem"
+                placeholder={t('vocab.wordPhrasePlaceholder')}
                 value={newEntry.word}
                 dir={isRtlLanguage(newEntry.language) ? 'rtl' : undefined}
                 onChange={(e) => setNewEntry({ ...newEntry, word: e.target.value })}
@@ -518,13 +538,13 @@ export default function VocabularyView() {
               />
             </div>
             <div className="grid gap-2">
-              <Label htmlFor="new-lang" className="text-sm font-medium">Language</Label>
+              <Label htmlFor="new-lang" className="text-sm font-medium">{t('library.languageLabel')}</Label>
               <Select
                 value={newEntry.language}
                 onValueChange={(val) => setNewEntry({ ...newEntry, language: val ?? (languages[0]?.id || 'en') })}
               >
                 <SelectTrigger>
-                  <SelectValue placeholder="Select language" />
+                  <SelectValue placeholder={t('library.selectLanguage')} />
                 </SelectTrigger>
                 <SelectContent>
                   {languages.map(lang => (
@@ -534,10 +554,10 @@ export default function VocabularyView() {
               </Select>
             </div>
             <div className="grid gap-2">
-              <Label htmlFor="new-translation" className="text-sm font-medium">Translation</Label>
+              <Label htmlFor="new-translation" className="text-sm font-medium">{t('vocab.translationLabel')}</Label>
               <Input
                 id="new-translation"
-                placeholder="Enter translation..."
+                placeholder={t('vocab.translationPlaceholder')}
                 value={newEntry.translation}
                 onChange={(e) => setNewEntry({ ...newEntry, translation: e.target.value })}
                 onKeyDown={(e) => { if (e.key === 'Enter') handleAddEntry(); }}
@@ -545,9 +565,9 @@ export default function VocabularyView() {
             </div>
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setIsAddDialogOpen(false)}>Cancel</Button>
+            <Button variant="outline" onClick={() => setIsAddDialogOpen(false)}>{t('common.cancel')}</Button>
             <Button onClick={handleAddEntry} disabled={!newEntry.word.trim() || !newEntry.translation.trim()}>
-              Add
+              {t('common.add')}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -561,25 +581,25 @@ export default function VocabularyView() {
           <TableHeader>
             <TableRow className="border-b border-hairline bg-muted/20">
               <TableHead className="w-[220px]">
-                <SortButton label="Word" sortKey="word" sortConfig={sortConfig} onSort={handleSort} />
+                <SortButton label={t('vocab.columnWord')} sortKey="word" sortConfig={sortConfig} onSort={handleSort} />
               </TableHead>
               <TableHead className="w-[220px]">
-                <SortButton label="Translation" sortKey="translation" sortConfig={sortConfig} onSort={handleSort} />
+                <SortButton label={t('vocab.columnTranslation')} sortKey="translation" sortConfig={sortConfig} onSort={handleSort} />
               </TableHead>
               <TableHead className="w-[140px]">
-                <SortButton label="Parent" sortKey="parentWord" sortConfig={sortConfig} onSort={handleSort} />
+                <SortButton label={t('vocab.columnParent')} sortKey="parentWord" sortConfig={sortConfig} onSort={handleSort} />
               </TableHead>
               <TableHead className="w-[110px]">
-                <SortButton label="Status" sortKey="status" sortConfig={sortConfig} onSort={handleSort} />
+                <SortButton label={t('vocab.columnStatus')} sortKey="status" sortConfig={sortConfig} onSort={handleSort} />
               </TableHead>
               <TableHead className="w-[110px]">
-                <SortButton label="Language" sortKey="language" sortConfig={sortConfig} onSort={handleSort} />
+                <SortButton label={t('vocab.columnLanguage')} sortKey="language" sortConfig={sortConfig} onSort={handleSort} />
               </TableHead>
               <TableHead className="hidden md:table-cell w-[140px]">
-                <SortButton label="Tags" sortKey="tags" sortConfig={sortConfig} onSort={handleSort} />
+                <SortButton label={t('vocab.columnTags')} sortKey="tags" sortConfig={sortConfig} onSort={handleSort} />
               </TableHead>
               <TableHead className="hidden lg:table-cell w-[140px]">
-                <SortButton label="Last Updated" sortKey="updatedAt" sortConfig={sortConfig} onSort={handleSort} />
+                <SortButton label={t('vocab.columnLastUpdated')} sortKey="updatedAt" sortConfig={sortConfig} onSort={handleSort} />
               </TableHead>
               <TableHead className="w-[50px]"></TableHead>
             </TableRow>
@@ -588,7 +608,7 @@ export default function VocabularyView() {
             {filteredVocab.length === 0 ? (
               <TableRow>
                 <TableCell colSpan={8} className="h-32 text-center text-muted-foreground">
-                  No vocabulary found matching your filters.
+                  {t('vocab.noMatch')}
                 </TableCell>
               </TableRow>
             ) : (
@@ -603,7 +623,7 @@ export default function VocabularyView() {
                       {item.word}
                       {isPhrase(item.word) && (
                         <Badge variant="outline" className="rounded-full border-hairline text-[9px] px-1.5 py-0 h-4 font-normal uppercase tracking-wide text-muted-foreground">
-                          PHRASE
+                          {t('vocab.phraseBadge')}
                         </Badge>
                       )}
                     </span>
@@ -632,7 +652,7 @@ export default function VocabularyView() {
                     ) : '–'}
                   </TableCell>
                   <TableCell className="hidden lg:table-cell text-xs text-muted-foreground">
-                    {format(item.updatedAt, 'MMM d, yyyy')}
+                    {format(item.updatedAt, 'MMM d, yyyy', { locale: dateFnsLocale(i18n.resolvedLanguage) })}
                   </TableCell>
                   <TableCell>
                     <RowActions item={item} onEdit={setEditingEntry} />
@@ -650,7 +670,7 @@ export default function VocabularyView() {
       <div className="flex flex-col gap-2">
         {filteredVocab.length === 0 ? (
           <div className="rounded-2xl border border-hairline bg-card p-8 text-center text-sm text-muted-foreground">
-            No vocabulary found matching your filters.
+            {t('vocab.noMatch')}
           </div>
         ) : (
           visibleVocab.map(item => {
@@ -667,7 +687,7 @@ export default function VocabularyView() {
               meta.push(
                 <span key="phrase" className="inline-flex items-center gap-1">
                   <Tag className="h-3 w-3" />
-                  PHRASE
+                  {t('vocab.phraseBadge')}
                 </span>
               );
             }
@@ -688,7 +708,7 @@ export default function VocabularyView() {
                       <span className="font-medium text-base break-words">{item.word}</span>
                       {isPhrase(item.word) && item.parentWord && (
                         <Badge variant="outline" className="rounded-full border-hairline text-[9px] px-1.5 py-0 h-4 font-normal uppercase tracking-wide text-muted-foreground">
-                          PHRASE
+                          {t('vocab.phraseBadge')}
                         </Badge>
                       )}
                     </div>
@@ -724,7 +744,11 @@ export default function VocabularyView() {
             onClick={() => setVisibleCount(c => c + PAGE_SIZE)}
           >
             <ChevronDown className="h-4 w-4" />
-            Show {Math.min(PAGE_SIZE, hiddenCount)} more ({visibleVocab.length} of {filteredVocab.length})
+            {t('vocab.showMore', {
+              count: Math.min(PAGE_SIZE, hiddenCount),
+              shown: visibleVocab.length,
+              total: filteredVocab.length,
+            })}
           </Button>
         </div>
       )}
@@ -743,6 +767,7 @@ export default function VocabularyView() {
           saveWord(word, editingEntry?.language ?? 'en', annotation)
         }
       />
+      <AiCardsDialog open={isCardsOpen} onOpenChange={setIsCardsOpen} onConfigureAi={onConfigureAi} />
     </PageLayout>
   );
 }

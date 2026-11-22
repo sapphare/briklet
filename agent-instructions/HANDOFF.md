@@ -32,6 +32,8 @@
 
 ## 0. Change Log
 
+- **2026-11-22:** Published a review snapshot of Brikky AI, the model picker, localization and gamification. TypeScript, the web build and the Node test suite passed on the staged source.
+
 ### 03.10 / Oct 3, 2026 — Git collaboration policy + release-oriented repository cleanup
 
 **GitHub publication follow-up.** The new `sapphare/briklet` repository was initialized on GitHub with an MIT `LICENSE`. Its one-file, unrelated initial history was fetched and merged into local `main` without force-pushing or discarding either history; `README.md` now links the chosen license. The combined branch was then prepared for its first push.

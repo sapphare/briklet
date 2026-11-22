@@ -20,6 +20,20 @@ export const statusLabels: Record<LearningStatus, string> = {
 };
 
 /**
+ * i18next key suffix under `common.status` for each value — the translated
+ * equivalents of `statusLabels` for UI surfaces. Locale-free (lib) so views
+ * can build `t(`common.status.${statusLabelKey[status]}`)`.
+ */
+export const statusLabelKey: Record<LearningStatus, string> = {
+  'new': 'new',
+  'learning-1': 'learning1',
+  'learning-2': 'learning2',
+  'learning-3': 'learning3',
+  'known': 'known',
+  'ignore': 'ignore',
+};
+
+/**
  * Badge-style colors (Vocabulary table, tooltips, stats) — the CANONICAL
  * ladder (user convention — keep EVERY surface aligned: dialog chips, reader
  * words, quick-status dots, stats chart): Familiar = orange, Learning = yellow,

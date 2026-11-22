@@ -1,4 +1,6 @@
+import { useGamification } from '../hooks/useGamification';
 import { useState, useMemo, useEffect, useRef } from 'react';
+import { useTranslation } from 'react-i18next';
 import { useApp } from '../context/AppContext';
 import { useToast } from '../App';
 import { Button } from '../components/ui/button';
@@ -19,6 +21,7 @@ import {
 } from '../components/ui/select';
 import { 
   Brain, 
+  Sparkles,
   RotateCcw, 
   CheckCircle2, 
   XCircle, 
@@ -44,6 +47,7 @@ import { applySrs, isDue } from '../lib/srs';
 import { safeLanguageFilter } from '../lib/preferences';
 import { statusOrder } from '../lib/status';
 import { motion, AnimatePresence } from 'motion/react';
+import AiClozeDialog from '../components/AiClozeDialog';
 import PageHeader from '../components/PageHeader';
 import PageLayout from '../components/PageLayout';
 
@@ -63,12 +67,17 @@ const getNextStatus = (status: LearningStatus, correct: boolean): LearningStatus
 interface ReviewViewProps {
   autoStartKey?: number | null;
   onReviewingChange?: (reviewing: boolean) => void;
+  /** Opens AI settings from the cloze practice setup notice. */
+  onConfigureAi?: () => void;
 }
 
-export default function ReviewView({ autoStartKey, onReviewingChange }: ReviewViewProps) {
+export default function ReviewView({ autoStartKey, onReviewingChange, onConfigureAi }: ReviewViewProps) {
   const { vocabulary, languages, saveWord, settings, updateSettings, preferences, updatePreferences } = useApp();
   const { addToast } = useToast();
+  const { t } = useTranslation();
+  const { recordActivity, recordStreak } = useGamification();
   const [isReviewing, setIsReviewing] = useState(false);
+  const [isPracticeOpen, setIsPracticeOpen] = useState(false);
   const [deck, setDeck] = useState<WordAnnotation[]>([]);
   const [isFlipped, setIsFlipped] = useState(false);
   const [sessionStats, setSessionStats] = useState({ correct: 0, incorrect: 0, leveledUp: 0 });
@@ -128,9 +137,9 @@ export default function ReviewView({ autoStartKey, onReviewingChange }: ReviewVi
 
     if (filtered.length === 0) {
       if (dueOnly && dueNowCount === 0) {
-        addToast('No cards due for review right now 🎉', 'info');
+        addToast(t('toasts.noDue'), 'info');
       } else {
-        addToast('No cards match your filters', 'info');
+        addToast(t('toasts.noMatchFilters'), 'info');
       }
       return;
     }
@@ -159,6 +168,7 @@ export default function ReviewView({ autoStartKey, onReviewingChange }: ReviewVi
   const currentWord = deck[remainingIndices[0]];
 
   const handleAnswer = (correct: boolean) => {
+    if (!currentWord) return;
     if (currentWord) {
       const key = `${currentWord.word.toLowerCase()}_${currentWord.language}`;
       // Use the LIVE data (deck is a snapshot; saveWord may have changed it on a requeue)
@@ -180,7 +190,13 @@ export default function ReviewView({ autoStartKey, onReviewingChange }: ReviewVi
           setSessionStats(prev => ({ ...prev, leveledUp: prev.leveledUp + 1 }));
         }
       }
-      saveWord(currentWord.word, currentWord.language, patch);
+      saveWord(currentWord.word, currentWord.language, patch, { trackActivity: false });
+      recordActivity({
+        xp: { amount: correct ? 10 : 2, source: 'review', description: correct ? 'gamification.xp.reviewCorrect' : 'gamification.xp.reviewIncorrect' },
+        goal: { type: 'review_cards', increment: 1 },
+        streak: 'review_card',
+      });
+      if (correct && remainingIndices.length === 1) recordStreak('review_session');
     }
     if (correct) {
       setSessionStats(prev => ({ ...prev, correct: prev.correct + 1 }));
@@ -296,31 +312,31 @@ export default function ReviewView({ autoStartKey, onReviewingChange }: ReviewVi
           <CheckCircle2 className="h-10 w-10 text-primary" />
         </div>
         <div className="space-y-2">
-          <h2 className="text-3xl font-semibold tracking-tight-apple">Review Complete!</h2>
-          <p className="text-muted-foreground text-base">You've finished this session.</p>
+          <h2 className="text-3xl font-semibold tracking-tight-apple">{t('review.completeTitle')}</h2>
+          <p className="text-muted-foreground text-base">{t('review.completeBody')}</p>
         </div>
         <div className="grid grid-cols-2 gap-4 max-w-sm mx-auto">
           <Card className="border-hairline bg-card">
             <CardHeader className="p-4 pb-2">
               <CardTitle className="text-2xl font-semibold tracking-tight-apple text-green-500">{sessionStats.correct}</CardTitle>
-              <CardDescription className="text-base">Correct</CardDescription>
+              <CardDescription className="text-base">{t('review.correct')}</CardDescription>
             </CardHeader>
           </Card>
           <Card className="border-hairline bg-card">
             <CardHeader className="p-4 pb-2">
               <CardTitle className="text-2xl font-semibold tracking-tight-apple text-red-500">{sessionStats.incorrect}</CardTitle>
-              <CardDescription className="text-base">Incorrect</CardDescription>
+              <CardDescription className="text-base">{t('review.incorrect')}</CardDescription>
             </CardHeader>
           </Card>
         </div>
         <p className="text-sm text-muted-foreground">
           {sessionStats.leveledUp > 0
-            ? `${sessionStats.leveledUp} word${sessionStats.leveledUp > 1 ? 's' : ''} leveled up this session 🎉`
-            : 'No words leveled up this session'}
+            ? t('review.leveledUp', { count: sessionStats.leveledUp })
+            : t('review.noLeveledUp')}
         </p>
         <Button onClick={() => stopReview()} className="gap-2">
           <RotateCcw className="h-4 w-4" />
-          Back to Setup
+          {t('review.backToSetup')}
         </Button>
       </div>
       </div>
@@ -339,13 +355,13 @@ export default function ReviewView({ autoStartKey, onReviewingChange }: ReviewVi
             size="icon"
             className="shrink-0"
             onClick={() => stopReview()}
-            aria-label="Exit review session"
+            aria-label={t('review.exitSessionAria')}
           >
             <X className="h-4 w-4" />
           </Button>
           <div className="flex-1 space-y-2">
             <div className="flex justify-between items-center text-sm font-medium text-muted-foreground">
-              <span>Progress</span>
+              <span>{t('common.progress')}</span>
               <span>{deck.length - remainingIndices.length} / {deck.length}</span>
             </div>
             <Progress value={progress} className="h-1.5" />
@@ -417,7 +433,7 @@ export default function ReviewView({ autoStartKey, onReviewingChange }: ReviewVi
                       <h2 className="text-4xl font-semibold tracking-tight-apple sm:text-5xl">{currentWord.word}</h2>
                       {currentWord.parentWord && (
                         <p className="text-sm text-muted-foreground italic">
-                          Parent: {currentWord.parentWord}
+                          {t('review.parentPrefix')}{currentWord.parentWord}
                         </p>
                       )}
                     </div>
@@ -442,8 +458,8 @@ export default function ReviewView({ autoStartKey, onReviewingChange }: ReviewVi
 
                 <div className="absolute bottom-6 flex items-center gap-2 text-xs text-muted-foreground">
                   <RotateCcw className="h-3 w-3" />
-                  <span className="desktop-only-hint">Click or press Space to flip</span>
-                  <span className="touch-only-hint">Tap to flip · swipe to grade</span>
+                  <span className="desktop-only-hint">{t('review.clickFlip')}</span>
+                  <span className="touch-only-hint">{t('review.tapFlip')}</span>
                 </div>
               </Card>
             </motion.div>
@@ -454,17 +470,17 @@ export default function ReviewView({ autoStartKey, onReviewingChange }: ReviewVi
         <div className="hidden items-center justify-center gap-2 text-xs text-muted-foreground sm:flex">
           <span className="flex items-center gap-1.5">
             <kbd className="rounded-md border border-hairline bg-muted px-1.5 py-0.5 font-mono text-[10px]">Space</kbd>
-            flip
+            {t('review.spaceKey')}
           </span>
           <span className="text-muted-foreground/50">·</span>
           <span className="flex items-center gap-1.5">
             <kbd className="rounded-md border border-hairline bg-muted px-1.5 py-0.5 font-mono text-[10px]">←</kbd>
-            incorrect
+            {t('review.incorrectKey')}
           </span>
           <span className="text-muted-foreground/50">·</span>
           <span className="flex items-center gap-1.5">
             <kbd className="rounded-md border border-hairline bg-muted px-1.5 py-0.5 font-mono text-[10px]">→</kbd>
-            correct
+            {t('review.correctKey')}
           </span>
         </div>
 
@@ -479,7 +495,7 @@ export default function ReviewView({ autoStartKey, onReviewingChange }: ReviewVi
             }}
           >
             <XCircle className="h-5 w-5 sm:h-6 sm:w-6" />
-            Incorrect
+            {t('review.incorrectButton')}
           </Button>
           <Button 
             variant="outline" 
@@ -491,7 +507,7 @@ export default function ReviewView({ autoStartKey, onReviewingChange }: ReviewVi
             }}
           >
             <CheckCircle2 className="h-5 w-5 sm:h-6 sm:w-6" />
-            Correct
+            {t('review.correctButton')}
           </Button>
         </div>
       </div>
@@ -503,12 +519,12 @@ export default function ReviewView({ autoStartKey, onReviewingChange }: ReviewVi
     <PageLayout>
       <PageHeader
         icon={Brain}
-        title="Review"
-        subtitle="Practice your vocabulary with spaced repetition."
+        title={t('review.title')}
+        subtitle={t('review.subtitle')}
         actions={(
           <Button variant="ghost" size="sm" className="gap-1.5 text-muted-foreground" onClick={() => setShowHow(v => !v)}>
             <Info className="h-4 w-4" />
-            How review works
+            {t('review.howItWorks')}
             <ChevronDown className={cn("h-3.5 w-3.5 transition-transform duration-200", showHow && "rotate-180")} />
           </Button>
         )}
@@ -517,7 +533,7 @@ export default function ReviewView({ autoStartKey, onReviewingChange }: ReviewVi
       <div className="md:hidden">
         <Button variant="ghost" size="sm" className="gap-1.5 text-muted-foreground" onClick={() => setShowHow(v => !v)}>
           <Info className="h-4 w-4" />
-          How review works
+          {t('review.howItWorks')}
           <ChevronDown className={cn("h-3.5 w-3.5 transition-transform duration-200", showHow && "rotate-180")} />
         </Button>
       </div>
@@ -533,37 +549,54 @@ export default function ReviewView({ autoStartKey, onReviewingChange }: ReviewVi
               className="overflow-hidden"
             >
               <p className="rounded-xl border border-border/70 bg-muted/20 px-4 py-3 text-sm leading-5 text-muted-foreground">
-                Review words with SM-2 spaced repetition. Correct answers level words up
-                (Familiar → Learning → Solid → Known) and schedule the next review; incorrect
-                answers bring the word back this session and re-schedule it for tomorrow.
+                {t('review.howItWorksBody')}
               </p>
             </motion.div>
           )}
         </AnimatePresence>
       </div>
 
+      {/* Practice with AI — intentionally outside the SRS session: its own card,
+          its own copy, no review grading chrome. */}
+      <Card className="gap-0 rounded-xl border border-border/70 bg-card py-0 ring-0">
+        <CardHeader className="border-b border-border/60 px-6 py-4">
+          <CardTitle className="flex items-center gap-2 text-lg font-semibold tracking-tight-apple">
+            <Sparkles className="h-4 w-4 text-primary" />
+            {t('review.practiceWithAi')}
+          </CardTitle>
+          <CardDescription>{t('review.practiceDescription')}</CardDescription>
+        </CardHeader>
+        <CardContent className="flex flex-wrap items-center justify-between gap-3 px-6 py-4">
+          <p className="text-xs text-muted-foreground">{t('aiCloze.noSrsNote')}</p>
+          <Button variant="outline" className="min-h-11 gap-2" onClick={() => setIsPracticeOpen(true)}>
+            <Sparkles className="h-4 w-4" />
+            {t('review.practiceWithAi')}
+          </Button>
+        </CardContent>
+      </Card>
+
       <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[minmax(0,2fr)_minmax(280px,1fr)]">
         <Card className="gap-0 rounded-xl border border-border/70 bg-card py-0 ring-0">
           <CardHeader className="border-b border-border/60 px-6 py-5">
             <CardTitle className="flex items-center gap-2 text-lg font-semibold tracking-tight-apple">
               <Settings2 className="h-4 w-4 text-muted-foreground" />
-              Session Settings
+              {t('review.sessionSettings')}
             </CardTitle>
-            <CardDescription>Configure your review deck.</CardDescription>
+            <CardDescription>{t('review.configureDeck')}</CardDescription>
           </CardHeader>
           <CardContent className="space-y-6 px-6 py-6">
             <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
               <div className="space-y-2">
                 <Label className="flex items-center gap-2 text-sm font-medium">
                   <Globe className="h-4 w-4" />
-                  Language
+                  {t('review.languageLabel')}
                 </Label>
                 <Select value={langFilter} onValueChange={(val) => setLangFilter(val ?? 'all')}>
                   <SelectTrigger className="w-full">
-                    <SelectValue placeholder="All Languages" />
+                    <SelectValue placeholder={t('common.allLanguages')} />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="all">All Languages</SelectItem>
+                    <SelectItem value="all">{t('common.allLanguages')}</SelectItem>
                     {languages.map(l => (
                       <SelectItem key={l.id} value={l.id}>{l.name}</SelectItem>
                     ))}
@@ -573,61 +606,61 @@ export default function ReviewView({ autoStartKey, onReviewingChange }: ReviewVi
               <div className="space-y-2">
                 <Label className="flex items-center gap-2 text-sm font-medium">
                   <Filter className="h-4 w-4" />
-                  Learning Status
+                  {t('review.learningStatusLabel')}
                 </Label>
                 <Select value={statusFilter} onValueChange={(val) => setStatusFilter(val ?? 'all')}>
                   <SelectTrigger className="w-full">
-                    <SelectValue placeholder="All Statuses" />
+                    <SelectValue placeholder={t('common.allStatuses')} />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="all">All Statuses</SelectItem>
-                    <SelectItem value="learning-1">Familiar</SelectItem>
-                    <SelectItem value="learning-2">Learning</SelectItem>
-                    <SelectItem value="learning-3">Solid</SelectItem>
-                    <SelectItem value="known">Known</SelectItem>
+                    <SelectItem value="all">{t('common.allStatuses')}</SelectItem>
+                    <SelectItem value="learning-1">{t('common.status.learning1')}</SelectItem>
+                    <SelectItem value="learning-2">{t('common.status.learning2')}</SelectItem>
+                    <SelectItem value="learning-3">{t('common.status.learning3')}</SelectItem>
+                    <SelectItem value="known">{t('common.status.known')}</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
               <div className="space-y-2">
                 <Label className="flex items-center gap-2 text-sm font-medium">
                   <Layers className="h-4 w-4" />
-                  Card Limit
+                  {t('review.cardLimitLabel')}
                 </Label>
                 <Select value={limit} onValueChange={(val) => setLimit(val ?? '20')}>
                   <SelectTrigger className="w-full">
-                    <SelectValue placeholder="20 cards" />
+                    <SelectValue placeholder={t('review.cardsOption', { count: 20 })} />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="10">10 cards</SelectItem>
-                    <SelectItem value="20">20 cards</SelectItem>
-                    <SelectItem value="50">50 cards</SelectItem>
-                    <SelectItem value="100">100 cards</SelectItem>
-                    <SelectItem value="1000">All available</SelectItem>
+                    <SelectItem value="10">{t('review.cardsOption', { count: 10 })}</SelectItem>
+                    <SelectItem value="20">{t('review.cardsOption', { count: 20 })}</SelectItem>
+                    <SelectItem value="50">{t('review.cardsOption', { count: 50 })}</SelectItem>
+                    <SelectItem value="100">{t('review.cardsOption', { count: 100 })}</SelectItem>
+                    <SelectItem value="1000">{t('review.allAvailable')}</SelectItem>
                   </SelectContent>
                 </Select>
                 {/* How many cards the current language/status/due filters would
                     actually deal — same list startReview draws from. */}
                 <p className="text-xs text-muted-foreground">
-                  {matchingCards.length} card{matchingCards.length === 1 ? '' : 's'} available
-                  {langFilter === 'all' ? '' : ` in ${languages.find(l => l.id === langFilter)?.name ?? langFilter}`}
+                  {t('review.cardsAvailable', { count: matchingCards.length })}
+                  {langFilter === 'all' ? '' : t('review.inLanguage', { language: languages.find(l => l.id === langFilter)?.name ?? langFilter })}
                 </p>
               </div>
             </div>
             <div className="divide-y divide-border/60 overflow-hidden rounded-xl border border-border/70 bg-muted/20">
               <div className="flex items-center justify-between gap-4 px-4 py-4">
                 <div className="space-y-0.5">
-                  <Label className="text-sm font-medium">Only due cards</Label>
+                  <Label className="text-sm font-medium">{t('review.onlyDue')}</Label>
                   <p className="text-xs text-muted-foreground">
-                    Review words currently scheduled for review.
+                    {t('review.onlyDueDesc')}
                   </p>
                 </div>
                 <Switch checked={dueOnly} onCheckedChange={setDueOnly} />
               </div>
               <div className="flex items-center justify-between gap-4 px-4 py-4">
                 <div className="space-y-0.5">
-                  <Label className="text-sm font-medium">Hide Parent Words</Label>
+                  <Label className="text-sm font-medium">{t('review.hideParentWords')}</Label>
                   <p className="text-xs text-muted-foreground">
-                    Review only the inflected forms — the lemma is not shown separately.
+                    {t('review.hideParentWordsDesc')}
                   </p>
                 </div>
                 <Switch
@@ -644,36 +677,36 @@ export default function ReviewView({ autoStartKey, onReviewingChange }: ReviewVi
               disabled={vocabList.length === 0}
             >
               <Brain className="h-5 w-5" />
-              Start Review Session
+              {t('review.startSession')}
             </Button>
           </CardFooter>
         </Card>
 
         <Card className="self-start gap-0 rounded-xl border border-border/70 bg-card py-0 ring-0">
           <CardHeader className="border-b border-border/60 px-6 py-5">
-            <CardTitle className="text-lg font-semibold tracking-tight-apple">Deck Stats</CardTitle>
-            <CardDescription>Available for review</CardDescription>
+            <CardTitle className="text-lg font-semibold tracking-tight-apple">{t('review.deckStats')}</CardTitle>
+            <CardDescription>{t('review.availableForReview')}</CardDescription>
           </CardHeader>
           <CardContent className="px-6 py-1">
             <div className="divide-y divide-border/50">
               <div className="flex items-center justify-between py-3">
                 <span className="flex items-center gap-2 text-sm text-muted-foreground">
                   <Clock className="h-4 w-4" />
-                  Due Now
+                  {t('review.dueNow')}
                 </span>
                 <span className="font-semibold text-lg text-primary">{dueNowCount}</span>
               </div>
               <div className="flex items-center justify-between py-3">
                 <span className="flex items-center gap-2 text-sm text-muted-foreground">
                   <BookOpen className="h-4 w-4" />
-                  Total Vocabulary
+                  {t('review.totalVocabulary')}
                 </span>
                 <span className="font-semibold text-lg">{scopedVocab.length}</span>
               </div>
               <div className="flex items-center justify-between py-3">
                 <span className="flex items-center gap-2 text-sm text-muted-foreground">
                   <RotateCw className="h-4 w-4" />
-                  Learning
+                  {t('review.learning')}
                 </span>
                 <span className="font-semibold text-lg text-amber-400">
                   {scopedVocab.filter(v => v.status.startsWith('learning')).length}
@@ -682,7 +715,7 @@ export default function ReviewView({ autoStartKey, onReviewingChange }: ReviewVi
               <div className="flex items-center justify-between py-3">
                 <span className="flex items-center gap-2 text-sm text-muted-foreground">
                   <CheckCircle2 className="h-4 w-4" />
-                  Known
+                  {t('review.known')}
                 </span>
                 <span className="font-semibold text-lg text-green-500">
                   {scopedVocab.filter(v => v.status === 'known').length}
@@ -692,6 +725,7 @@ export default function ReviewView({ autoStartKey, onReviewingChange }: ReviewVi
           </CardContent>
         </Card>
       </div>
+      <AiClozeDialog open={isPracticeOpen} onOpenChange={setIsPracticeOpen} onConfigureAi={onConfigureAi} />
     </PageLayout>
   );
 }

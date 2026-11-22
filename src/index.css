@@ -186,7 +186,9 @@
     bottom: max(0.5rem, var(--app-safe-bottom));
   }
   .app-bottom-clearance {
-    padding-bottom: calc(5.25rem + max(0.5rem, var(--app-safe-bottom)));
+    /* Clears BOTH the fixed bottom bar and the floating chat button above it,
+       so the last row of any scrollable screen is never hidden behind either. */
+    padding-bottom: calc(10.25rem + max(0.5rem, var(--app-safe-bottom)));
   }
   .reader-bottom-safe {
     bottom: max(0.75rem, var(--app-safe-bottom));

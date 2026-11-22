@@ -1,7 +1,9 @@
 // Unit tests for the AppState schema migration runner (src/lib/migrations.ts).
 // Run: node scripts/test-migrations.mjs
 import { assert } from './test-helpers.mjs';
-import { migrateState, runMigrations, CURRENT_SCHEMA_VERSION } from '../src/lib/migrations.ts';
+import { readFileSync } from 'node:fs';
+import { migrateState, runMigrations, CURRENT_SCHEMA_VERSION, normalizeAiSettings } from '../src/lib/migrations.ts';
+import { createDefaultGamification } from '../src/lib/gamification.ts';
 
 // A minimal but valid AppState-shaped blob (fields the runner checks for).
 const validState = extra => ({
@@ -64,11 +66,127 @@ assert(partialV2.preferences.statsLanguage === 'all', 'v3 fills in the filters t
 const currentNoPrefs = migrateState(validState({ schemaVersion: CURRENT_SCHEMA_VERSION, preferences: undefined }));
 assert(currentNoPrefs.preferences.libraryCompletion === 'all', 'current state without preferences is normalized');
 
+// --- v4: interface locale ----------------------------------------------------
+
+// A v3 state has no uiLocale — it gains 'en' (the language the UI was already
+// in), so an existing user never gets silently switched to their browser locale.
+const fromV3 = migrateState(validState({ schemaVersion: 3 }));
+assert(fromV3.settings.uiLocale === 'en', 'v3 → v4 defaults the UI locale to English');
+
+// A locale the user already chose survives the migration.
+const keepLocale = migrateState(validState({
+  schemaVersion: 3,
+  settings: { ...validState({}).settings, uiLocale: 'ru' },
+}));
+assert(keepLocale.settings.uiLocale === 'ru', 'v4 keeps an already-chosen UI locale');
+
+// Unversioned (v1) states get stamped through every step, uiLocale included.
+assert(noVersion.settings.uiLocale === 'en', 'unversioned state gains the default UI locale');
+
+// v6: AI remains off until the user opts in; existing AI choices survive.
+const fromV5 = migrateState(validState({ schemaVersion: 5 }));
+assert(fromV5.settings.ai.enabled === false, 'AI defaults off');
+assert(fromV5.gamification.settings.streakFreeze === false, 'partial state without gamification gets freeze defaults');
+assert(fromV5.settings.ai.mode === 'own-key', 'own-key default');
+assert(fromV5.settings.ai.openRouterModel === 'google/gemini-3.1-flash-lite', 'default OpenRouter model');
+const customAi = migrateState(validState({
+  schemaVersion: 5,
+  settings: { ...validState({}).settings, ai: { enabled: true, provider: 'anthropic' } },
+}));
+assert(customAi.settings.ai.enabled === true && customAi.settings.ai.provider === 'anthropic', 'v6 preserves choices');
+
+// v7: streak freeze defaults off, with availability derived from the opt-in.
+const fromV6 = migrateState(validState({
+  schemaVersion: 6,
+  gamification: (() => {
+    const g = createDefaultGamification();
+    delete g.streak.freezeAvailable;
+    delete g.settings.streakFreeze;
+    g.streak.current = 4;
+    g.xp.total = 123;
+    return g;
+  })(),
+}));
+assert(fromV6.schemaVersion === CURRENT_SCHEMA_VERSION, 'v6 state stamped to the current version');
+assert(fromV6.gamification.settings.streakFreeze === false && fromV6.gamification.streak.freezeAvailable === false, 'v7 defaults freeze off and unavailable for existing users');
+assert(fromV6.gamification.streak.current === 4 && fromV6.gamification.xp.total === 123, 'v7 preserves gamification progress');
+
+const optedIn = createDefaultGamification();
+optedIn.settings.streakFreeze = true;
+delete optedIn.streak.freezeAvailable;
+const keepFreeze = migrateState(validState({ schemaVersion: 6, gamification: optedIn }));
+assert(keepFreeze.gamification.settings.streakFreeze === true && keepFreeze.gamification.streak.freezeAvailable === false, 'v7 preserves an opt-in without inventing freeze availability');
+
+const partial = migrateState(validState({ schemaVersion: 6, gamification: {
+  ...createDefaultGamification(),
+  settings: { enabled: false, streakActions: ['reading'] },
+  streak: { current: 4, longest: 4, lastActiveDate: '2026-01-01', history: [] },
+} }));
+assert(partial.gamification.settings.enabled === false && partial.gamification.settings.streakActions.join() === 'reading', 'v7 preserves partial existing preferences');
+assert(partial.gamification.settings.streakFreeze === false && partial.gamification.streak.freezeAvailable === false, 'v7 fills missing freeze fields with false');
+
+const earnedFreeze = createDefaultGamification();
+earnedFreeze.settings.streakFreeze = true;
+earnedFreeze.streak.freezeAvailable = true;
+const earnedUpgrade = migrateState(validState({ schemaVersion: 6, gamification: earnedFreeze }));
+assert(earnedUpgrade.gamification.streak.freezeAvailable && earnedUpgrade.gamification.settings.streakFreeze, 'v7 preserves an earned freeze and opt-in');
+assert(JSON.stringify(migrateState(earnedUpgrade)) === JSON.stringify(earnedUpgrade), 'freeze migration is idempotent');
+
+const fromV4 = migrateState(validState({ schemaVersion: 4 }));
+assert(fromV4.gamification.settings.streakFreeze === false && typeof fromV4.gamification.streak.freezeAvailable === 'boolean', 'pre-v5 state gains freeze fields through v5→v7');
+
+// --- v8: explicit AI translation target ------------------------------------
+
+const fromV7 = migrateState(validState({
+  schemaVersion: 7,
+  settings: { ...validState({}).settings, homeLanguage: 'de' },
+}));
+assert(fromV7.schemaVersion === 8, 'v7 state stamped to v8');
+assert(fromV7.settings.ai.translationTarget === 'de', 'v8 defaults the translation target to the home language');
+assert(fromV7.settings.homeLanguage === 'de', 'v8 keeps the home language');
+assert(fromV7.settings.ai.enabled === false && fromV7.settings.ai.provider === 'openrouter', 'v8 keeps AI defaults off');
+assert(fromV7.texts[0].id === 't1' && fromV7.vocabulary.a_en.word === 'a', 'v8 preserves user data');
+
+const noHome = migrateState(validState({ schemaVersion: 7 }));
+assert(noHome.settings.ai.translationTarget === 'en', 'v8 falls back to English without a home language');
+
+const chosenTarget = migrateState(validState({
+  schemaVersion: 7,
+  settings: {
+    ...validState({}).settings,
+    homeLanguage: 'de',
+    ai: { enabled: true, mode: 'own-key', provider: 'anthropic', openRouterModel: 'm', anthropicModel: 'a', translationTarget: 'fr' },
+  },
+}));
+assert(chosenTarget.settings.ai.translationTarget === 'fr', 'v8 preserves an existing translation target');
+assert(chosenTarget.settings.ai.provider === 'anthropic' && chosenTarget.settings.ai.enabled, 'v8 preserves AI choices');
+
+// A current-version blob that lost the field (hand-edited backup, partial
+// restore) is repaired on load instead of leaving an undefined target.
+const repairedTarget = migrateState(validState({
+  schemaVersion: CURRENT_SCHEMA_VERSION,
+  settings: {
+    ...validState({}).settings,
+    homeLanguage: 'it',
+    ai: { enabled: true, mode: 'own-key', provider: 'openrouter', openRouterModel: 'm', anthropicModel: 'a' },
+  },
+}));
+assert(repairedTarget.settings.ai.translationTarget === 'it', 'current-version state regains a translation target from homeLanguage');
+
+// --- v8 AI default also applies to backup import / hydration (fix 1) --------
+
+assert(normalizeAiSettings({ enabled: true, mode: 'own-key', provider: 'openrouter', openRouterModel: 'm', anthropicModel: 'a' }, 'de').translationTarget === 'de', 'import rule derives the target from homeLanguage');
+assert(normalizeAiSettings({ translationTarget: 'fr' }, 'de').translationTarget === 'fr', 'import rule keeps an explicit target');
+assert(normalizeAiSettings(undefined, undefined).translationTarget === 'en', 'import rule falls back to English');
+assert(normalizeAiSettings({ enabled: true }, 'de').enabled === true, 'import rule keeps existing AI choices');
+const appContextSource = readFileSync(new URL('../src/context/AppContext.tsx', import.meta.url), 'utf8');
+assert(appContextSource.includes('normalizeAiSettings(raw.settings.ai'), 'backup import / hydration goes through the shared AI rule');
+
 // --- future version (newer build) left untouched ----------------------------
 
-const future = migrateState(validState({ schemaVersion: CURRENT_SCHEMA_VERSION + 5 }));
+const future = migrateState(validState({ schemaVersion: 11 }));
 assert(future !== null, 'future-version state accepted');
-assert(future.schemaVersion === CURRENT_SCHEMA_VERSION + 5, 'future version NOT stamped down');
+assert(future.schemaVersion === 11, 'future version NOT stamped down');
 assert(future.texts[0].id === 't1', 'future-version data preserved untouched');
 
 // --- sequential runner with a fake table ------------------------------------
