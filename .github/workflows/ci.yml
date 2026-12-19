@@ -1,15 +1,14 @@
 name: CI
 
-# Runs on pushes/PRs to any branch. The 13 Node test suites import the .ts
-# sources directly (Node type-stripping — needs Node ≥ 23.6), so the runner
-# pins a recent LTS with native TS support.
+# Runs on pushes/PRs to any branch. The Node test suites import .ts sources
+# directly (Node type-stripping — needs Node >= 23.6), so runners pin Node 24.
 on:
   push:
   pull_request:
   workflow_dispatch:
 
 jobs:
-  test:
+  verify:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -26,11 +25,34 @@ jobs:
       - name: Typecheck (strict)
         run: npm run lint
 
-      - name: Build
+      - name: Build (default root base)
         run: npm run build
 
-      - name: Logic test suites (all 13)
+      - name: Build (GitHub Pages subpath)
+        run: npm run build:pages
+
+      - name: Logic test suites (31)
         run: npm test
+
+      - name: MCP server test suites (4)
+        run: npm run test:mcp
+
+      - name: macOS Python store & backup tests
+        run: python3 -m unittest discover -s macos -p "test_*.py"
+
+  ui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
 
       - name: Install Chromium
         run: npx playwright install --with-deps chromium

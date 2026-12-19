@@ -32,6 +32,8 @@
 
 ## 0. Change Log
 
+- **2026-12-19:** Organized the r15 repository for public GitHub publication: archived internal sprint/redesign notes outside the repo, restored portable `android/capacitor.settings.gradle`, ignored `node_modules` symlinks and synced `package-lock.json`, updated MIT copyright to Safar Ghiyasov with `package.json` metadata and `THIRD_PARTY_NOTICES.md`, refreshed `README.md`/`CHANGELOG.md`/`agent-instructions/AGENTS.md`, configured subpath-safe GitHub Pages deployment (`VITE_BASE_PATH=/briklet/`, `pages.yml`), and expanded `ci.yml` to cover logic (31), MCP (4), macOS Python (51), and Playwright UI suites.
+
 - **2026-11-22:** Published a review snapshot of Brikky AI, the model picker, localization and gamification. TypeScript, the web build and the Node test suite passed on the staged source.
 
 ### 03.10 / Oct 3, 2026 — Git collaboration policy + release-oriented repository cleanup

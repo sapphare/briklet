@@ -6,8 +6,8 @@ Client-side language-learning app (read → annotate words → SM-2 review). No 
 
 - `npm run dev` — Vite dev server (port 3000). `npm run build` — production build to `dist/`.
 - `npm run lint` — this is **only `tsc --noEmit`** (strict). There is no ESLint/Prettier.
-- `npm test` — all 13 suites. Single suite: `npm run test:<name>` (`books|chapter|phrases|vocab|languages|srs|backup|search|images|home|migrations|preferences|anchor`).
-- Verify order (matches CI in `.github/workflows/ci.yml`): `lint` → `build` → `test`.
+- `npm test` — all 31 pure-logic suites. Single suite: `npm run test:<name>` (`package.json` lists all names). `npm run test:mcp` — all 4 local stdio MCP suites.
+- Verify order (matches CI in `.github/workflows/ci.yml`): `lint` → `build` / `build:pages` → `test` → `test:mcp` → `python3 -m unittest discover -s macos -p "test_*.py"`.
 - Path alias: `@/*` → `src/*` (`vite.config.ts`, `tsconfig.json`).
 
 ## Tests

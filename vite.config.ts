@@ -4,13 +4,17 @@ import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
+const rawBase = process.env.VITE_BASE_PATH || '/';
+const base = rawBase.endsWith('/') ? rawBase : `${rawBase}/`;
+
 export default defineConfig({
+  base,
   plugins: [
     react(),
     tailwindcss(),
     VitePWA({
       registerType: 'autoUpdate',
-      includeAssets: ['icon.svg', 'apple-touch-icon.png', 'favicon.png', 'logo.png'],
+      includeAssets: ['icon.svg', 'apple-touch-icon.png', 'favicon.png', 'logo.png', 'atmospheres/*.svg', 'atmospheres/*.webp'],
       manifest: {
         name: 'Briklet — Language Learning',
         short_name: 'Briklet',
@@ -19,7 +23,8 @@ export default defineConfig({
         background_color: '#1C1C1A',
         display: 'standalone',
         orientation: 'portrait',
-        start_url: '/',
+        start_url: base,
+        scope: base,
         icons: [
           {
             src: 'icon-192.png',
