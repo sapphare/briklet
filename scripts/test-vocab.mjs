@@ -42,8 +42,8 @@ import { assert } from './test-helpers.mjs';
   assert(vocab['hatte_de'].parentWord === 'haben', 'child link intact after parent update');
 }
 
-// Quick-status saves (no parentWord field) keep the parent entry + link intact
-// — but since the save SETS a status, it now propagates family-wide (Aug 15).
+// Quick-status saves (no parentWord field) keep the parent entry + link
+// intact, and (BRK-04) change ONLY the targeted entry — no propagation.
 {
   let vocab = applySaveWord({}, 'Vorgänge', 'de', { status: 'learning-1', parentWord: 'Vorgang' });
   const parentId = vocab['vorgang_de'].id;
@@ -51,7 +51,8 @@ import { assert } from './test-helpers.mjs';
   vocab = applySaveWord(vocab, 'Vorgänge', 'de', { status: 'learning-2' }); // quick-status save
   assert(vocab['vorgang_de'].id === parentId, 'quick-status save keeps the parent entry');
   assert(vocab['vorgänge_de'].parentWord === 'Vorgang', 'quick-status save keeps the child link');
-  assert(vocab['vorgang_de'].status === 'learning-2', 'status-only save propagates to the parent');
+  assert(vocab['vorgänge_de'].status === 'learning-2', 'status-only save updates the targeted child');
+  assert(vocab['vorgang_de'].status === 'learning-1', 'status-only save does NOT propagate to the parent (BRK-04)');
 }
 
 // Parent trimmed on save; whitespace-only parent treated as cleared.
@@ -65,11 +66,13 @@ import { assert } from './test-helpers.mjs';
   assert(cleared['machen_de'], 'previously created parent entry stays in the dictionary');
 }
 
-// Self-parent does not create a self-referential entry or duplicate.
+// Self-parent (BRK-04 intentionally changed): creates no extra entry and
+// stores NO link — parentWord is cleared instead of kept as a self-reference.
 {
   const vocab = applySaveWord({}, 'laufen', 'de', { status: 'known', parentWord: 'LAUFEN' });
   assert(Object.keys(vocab).length === 1, `self-parent creates nothing extra (got ${Object.keys(vocab).length})`);
-  assert(vocab['laufen_de'].parentWord === 'LAUFEN', 'self-parent stored as typed (harmless)');
+  assert(!vocab['laufen_de'].parentWord, 'self-parent stores no link (cleared, BRK-04)');
+  assert(!vocab['laufen_de'].parentId, 'self-parent stores no parentId');
 }
 
 // Case-insensitive resolution: parent typed with different case links to the
@@ -150,14 +153,18 @@ import { assert } from './test-helpers.mjs';
 }
 
 // Existing parent WITH a translation is NOT overwritten by a different child
-// translation — the lemma stays the source of truth for the family.
+// translation. BRK-04 intentionally changed display precedence: the child's
+// OWN non-empty translation now wins; the parent is only a fallback.
 {
   let vocab = applySaveWord({}, 'do', 'en', { translation: 'to do' });
   vocab = applySaveWord(vocab, 'does', 'en', { translation: 'does (3rd person)', parentWord: 'do' });
   assert(vocab['do_en'].translation === 'to do', 'existing parent translation preserved');
   assert(vocab['does_en'].translation === 'does (3rd person)', 'child keeps its own more-specific translation');
-  // Parent's translation wins for display — the family reads as one unit.
-  assert(resolveTranslation(vocab, vocab['does_en']) === 'to do', 'child displays the parent translation when both exist');
+  assert(resolveTranslation(vocab, vocab['does_en']) === 'does (3rd person)', 'child-first: own translation wins when both exist (BRK-04)');
+  // Empty child translation still falls back to the parent for display.
+  const emptyChild = { ...vocab['does_en'], translation: '' };
+  assert(resolveTranslation(vocab, emptyChild) === 'to do', 'child with empty translation falls back to the parent');
+  assert(emptyChild.translation === '', 'resolveTranslation never mutates the stored child translation');
 }
 
 // resolveTranslation is a no-op for words without a parent.
@@ -167,41 +174,45 @@ import { assert } from './test-helpers.mjs';
   assert(resolveTranslation(vocab, undefined) === '', 'missing annotation resolves to empty');
 }
 
-// --- Family-wide status propagation (Aug 15, 2026) --------------------------
+// --- Status/SRS independence (BRK-04 replaces Aug 15 propagation) -----------
+// Auto-creation still seeds a NEW lemma with the child's initial status,
+// but every later save touches ONLY its targeted entry.
 
-// Child save propagates status UP to the lemma (both directions).
 {
   let vocab = applySaveWord({}, 'erklärt', 'de', { status: 'learning-1', parentWord: 'erklären' });
   assert(vocab['erklären_de'].status === 'learning-1', 'auto-created lemma inherits initial child status');
+  const lemmaBefore = vocab['erklären_de'];
 
-  // Child later reviewed to Known → the lemma follows.
+  // Child later reviewed to Known → only the child changes.
   vocab = applySaveWord(vocab, 'erklärt', 'de', { status: 'known' });
   assert(vocab['erklärt_de'].status === 'known', 'child status updated');
-  assert(vocab['erklären_de'].status === 'known', 'lemma inherits the child status');
+  assert(vocab['erklären_de'].status === 'learning-1', 'lemma status NOT changed by child save (BRK-04)');
+  assert(vocab['erklären_de'].updatedAt === lemmaBefore.updatedAt, 'lemma entry untouched by child save');
 }
 
-// Lemma save propagates status DOWN to every inflected form.
+// Lemma save changes only the lemma — forms keep their own statuses.
 {
   let vocab = applySaveWord({}, 'erklärt', 'de', { status: 'learning-1', parentWord: 'erklären' });
   vocab = applySaveWord(vocab, 'erkläre', 'de', { status: 'learning-1', parentWord: 'erklären' });
   assert(vocab['erkläre_de'].status === 'learning-1', 'second child saved');
 
-  // Lemma marked Known directly → both forms follow.
   vocab = applySaveWord(vocab, 'erklären', 'de', { status: 'known' });
-  assert(vocab['erklärt_de'].status === 'known', 'first form inherits lemma status');
-  assert(vocab['erkläre_de'].status === 'known', 'second form inherits lemma status');
+  assert(vocab['erklären_de'].status === 'known', 'lemma status updated');
+  assert(vocab['erklärt_de'].status === 'learning-1', 'first form NOT changed by lemma save (BRK-04)');
+  assert(vocab['erkläre_de'].status === 'learning-1', 'second form NOT changed by lemma save (BRK-04)');
 }
 
-// Sibling propagation: any family member's status change syncs the whole family.
+// Sibling independence: one form's status change reaches nobody else.
 {
   let vocab = applySaveWord({}, 'erklärt', 'de', { status: 'learning-1', parentWord: 'erklären' });
   vocab = applySaveWord(vocab, 'erkläre', 'de', { status: 'learning-1', parentWord: 'erklären' });
   vocab = applySaveWord(vocab, 'erkläre', 'de', { status: 'learning-3' });
-  assert(vocab['erklären_de'].status === 'learning-3', 'lemma follows the sibling change');
-  assert(vocab['erklärt_de'].status === 'learning-3', 'other sibling follows too');
+  assert(vocab['erkläre_de'].status === 'learning-3', 'targeted sibling updated');
+  assert(vocab['erklären_de'].status === 'learning-1', 'lemma NOT changed by sibling save (BRK-04)');
+  assert(vocab['erklärt_de'].status === 'learning-1', 'other sibling NOT changed (BRK-04)');
 }
 
-// SRS schedule fields stay PER-ENTRY — only status propagates.
+// SRS schedule fields stay PER-ENTRY under every save kind.
 {
   let vocab = applySaveWord({}, 'erklärt', 'de', { status: 'learning-1', parentWord: 'erklären', repetitions: 3, interval: 10, dueAt: 999, easeFactor: 2.2 });
   const lemmaBefore = vocab['erklären_de'];
@@ -258,13 +269,13 @@ console.log('ALL VOCAB ASSERTIONS PASSED ✅');
 console.log(JSON.stringify({
   parentAutoCreate: 'Vorgänge (learning-1) → parent Vorgang auto-created, inherits learning-1, child linked',
   parentPreserve: 'existing parent keeps its own state/identity (no duplicate)',
-  quickStatus: 'status-only saves never touch the parent entry or link',
-  selfParent: 'self-parent creates no duplicate entry',
-  familyTranslation: "'does' + translation + parent 'do' → parent created WITH the translation; display resolves to the lemma",
+  quickStatus: 'status-only saves touch only the targeted entry (BRK-04 independence)',
+  selfParent: 'self-parent creates no duplicate entry and stores no link (BRK-04)',
+  familyTranslation: "'does' + translation + parent 'do' → parent created WITH the translation; child display prefers its own translation (BRK-04)",
   familyBackfill: 'existing parent with empty translation receives the child\'s translation',
   familyPreserve: 'existing parent translation is never overwritten by a child\'s',
-  familyStatusBoth: 'status saves propagate BOTH ways across the family (child → lemma, lemma → forms, siblings)',
-  familyStatusSrs: 'SRS schedule fields stay per-entry; only status propagates',
+  familyStatusBoth: 'status saves are per-entry only — no propagation in any direction (BRK-04)',
+  familyStatusSrs: 'SRS schedule fields stay per-entry under every save kind',
   srsOnlySave: 'saves without a status field do not ripple',
-  parentKeys: 'parentWordKeys() returns exactly the lemma keys (for hide-parent-words)',
+  parentKeys: 'parentWordKeys() returns exactly the lemma keys (legacy compat; selector lives in reviewQueue.ts)',
 }, null, 2));

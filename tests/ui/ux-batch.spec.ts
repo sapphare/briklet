@@ -47,12 +47,15 @@ const state = {
 };
 
 async function clickNav(page: Page, name: RegExp) {
-  const sidebarButton = page.locator('aside').getByRole('button', { name });
-  if (await sidebarButton.isVisible()) {
+  const sidebarButton = page.locator('aside').getByRole('button', { name }).first();
+  try {
+    await expect(sidebarButton).toBeVisible({ timeout: 2500 });
     await sidebarButton.click();
     return;
+  } catch {
+    // Phone widths (or a slow first paint): the dock is the nav there.
+    await page.locator('nav.app-bottom-bar').getByRole('button', { name }).first().click();
   }
-  await page.locator('nav.app-bottom-bar').getByRole('button', { name }).click();
 }
 
 /** Pick a value from one of the shared Select controls. */
@@ -87,9 +90,9 @@ test('Statistics follows the language selector', async ({ page }) => {
   await page.goto('/');
   await clickNav(page, /^Statistics/);
 
-  const totalWords = page.locator('[data-slot="card"]')
-    .filter({ hasText: 'Unique words annotated' })
-    .locator('.text-3xl');
+  const totalWords = page.locator('[data-slot="stats-kpi-card"]')
+    .filter({ has: page.getByText('Total Words', { exact: true }) })
+    .getByText(/^\d+$/);
   await expect(totalWords).toHaveText('3');
 
   // The header renders desktop and mobile action rows; only one is visible.
@@ -155,6 +158,11 @@ test('flashcards answer by swipe', async ({ page }) => {
   await page.mouse.move(centre.x - 120, centre.y, { steps: 10 });
   await page.mouse.up();
   await expect(progress).toHaveText('0 / 3');
+  // Let the outgoing flight (and its 340ms grading lock) finish before the
+  // next swipe: a release inside that window is dropped by design (see the
+  // rapid-reswipe repro in batch-review-deck-home-verification-receipt.md).
+  await expect(page.locator('[data-slot="review-card-outgoing"]')).toHaveCount(0);
+  await page.waitForTimeout(450);
 
   // Right = correct: the card leaves the deck.
   await page.mouse.move(centre.x, centre.y);
@@ -164,26 +172,30 @@ test('flashcards answer by swipe', async ({ page }) => {
   await expect(progress).toHaveText('1 / 3');
 });
 
-test('Home Continue Reading spans the card width', async ({ page }) => {
+test('Home Continue Reading card anchors the primary object', async ({ page }) => {
   test.skip(test.info().project.name !== 'desktop-chromium', 'desktop layout');
 
   await page.goto('/');
+  const card = page.locator('[data-slot="continue-reading"]');
+  await expect(card).toBeVisible();
   const button = page.getByRole('button', { name: /Continue Reading/ });
   await expect(button).toBeVisible();
 
-  const cardBox = (await page.locator('[data-slot="continue-reading"]').boundingBox())!;
-  const trackBox = (await page.locator('[data-slot="progress-track"]').first().boundingBox())!;
+  const cardBox = (await card.boundingBox())!;
+  const trackBox = (await page.locator('[data-slot="continue-reading"] [data-slot="progress-track"]').first().boundingBox())!;
   const buttonBox = (await button.boundingBox())!;
 
-  // The button anchors the card's right edge (24px content padding) and the bar
-  // fills everything before it — no dead space to the right of the row.
-  const rightGap = cardBox.x + cardBox.width - (buttonBox.x + buttonBox.width);
-  expect(rightGap).toBeGreaterThan(16);
-  expect(rightGap).toBeLessThan(32);
-  expect(trackBox.width).toBeGreaterThan(500);
-  expect(trackBox.x + trackBox.width).toBeLessThanOrEqual(buttonBox.x);
-  // Both sit on the same baseline (items-end), so the row reads as one unit.
-  expect(Math.abs((trackBox.y + trackBox.height) - (buttonBox.y + buttonBox.height))).toBeLessThanOrEqual(4);
+  // Redesigned card: cover column + content; the progress bar spans the
+  // content column and the button is its own full-height action below it.
+  // Everything stays inside the card's padding box — no dead space past the
+  // card's right edge, and the bar never collides with the button.
+  expect(trackBox.width).toBeGreaterThan(300);
+  expect(trackBox.x).toBeGreaterThan(cardBox.x);
+  expect(trackBox.x + trackBox.width).toBeLessThanOrEqual(cardBox.x + cardBox.width - 16);
+  expect(buttonBox.y).toBeGreaterThanOrEqual(trackBox.y + trackBox.height - 1);
+  // Desktop Home uses the compact 40px action; touch sizes are covered in home-identity.
+  expect(Math.round(buttonBox.height)).toBe(40);
+  await expect(card).toContainText('%');
 });
 
 test('a long press drags straight onto a status chip', async ({ page }) => {
@@ -191,8 +203,8 @@ test('a long press drags straight onto a status chip', async ({ page }) => {
 
   await page.goto('/');
   await clickNav(page, /^Library/);
-  await page.locator('[data-slot="card"]').filter({ hasText: 'UX Reader' })
-    .getByRole('button', { name: /Start Reading|Continue/ }).click();
+  await page.locator('[data-slot="library-card-grid"], [data-slot="library-card-list"]').filter({ hasText: 'UX Reader' })
+    .getByRole('button', { name: 'Open book: UX Reader' }).click();
   await expect(page.getByRole('heading', { name: 'UX Reader' })).toBeVisible();
 
   const word = page.locator('span[data-start]', { hasText: 'Delta' }).first();
@@ -223,8 +235,8 @@ test('a long press released in place keeps the ring open', async ({ page }) => {
 
   await page.goto('/');
   await clickNav(page, /^Library/);
-  await page.locator('[data-slot="card"]').filter({ hasText: 'UX Reader' })
-    .getByRole('button', { name: /Start Reading|Continue/ }).click();
+  await page.locator('[data-slot="library-card-grid"], [data-slot="library-card-list"]').filter({ hasText: 'UX Reader' })
+    .getByRole('button', { name: 'Open book: UX Reader' }).click();
   await expect(page.getByRole('heading', { name: 'UX Reader' })).toBeVisible();
 
   const word = page.locator('span[data-start]', { hasText: 'Delta' }).first();

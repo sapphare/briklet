@@ -55,7 +55,15 @@ async function prepare(page: Page) {
   await page.route('**/api/v1/chat/completions', route => { chatRequests.push(route.request().url()); return route.abort(); });
   await page.route('**/api/v1/messages', route => { chatRequests.push(route.request().url()); return route.abort(); });
   await page.goto('/');
-  await page.getByRole('button', { name: 'Settings', exact: true }).first().click();
+  // The shell now keeps both breakpoint Settings buttons in the DOM (one
+  // hidden per width); pick the visible one instead of the first match.
+  const sidebarSettings = page.locator('aside').getByRole('button', { name: 'Settings', exact: true }).first();
+  try {
+    await expect(sidebarSettings).toBeVisible({ timeout: 2500 });
+    await sidebarSettings.click();
+  } catch {
+    await page.locator('header').getByRole('button', { name: 'Settings', exact: true }).first().click();
+  }
   await expect(page.locator('#ai-settings')).toBeVisible();
 }
 

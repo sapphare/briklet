@@ -24,10 +24,10 @@ import {
   ComposedChart,
 } from 'recharts';
 import { 
-  BookOpen, 
-  Table, 
-  CheckCircle2, 
-  TrendingUp, 
+  BookOpen,
+  CheckCircle2,
+  Table,
+  TrendingUp,
   BarChart3,
   Globe,
   Flame,
@@ -39,6 +39,7 @@ import {
   Star,
   Zap,
   Brain,
+  ChevronDown,
   type LucideIcon,
 } from 'lucide-react';
 import {
@@ -52,9 +53,11 @@ import { format, startOfDay, eachDayOfInterval, subDays, addDays, isSameDay, sta
 import PageHeader from '../components/PageHeader';
 import PageLayout from '../components/PageLayout';
 import { statusChartColors } from '../lib/status';
+import { countVocabulary } from '../lib/vocab';
 import { safeLanguageFilter } from '../lib/preferences';
 import { dateFnsLocale, formatNumber } from '../lib/intlFormat';
 import { cn } from '../lib/utils';
+import { Button } from '../components/ui/button';
 import { ACHIEVEMENTS, currentStreak } from '../lib/gamification';
 import type { DailyGoal, GamificationState, LanguageConfig, WeeklyGoal } from '../types';
 
@@ -93,15 +96,14 @@ function ChartTooltip({ active, payload, label, valueLabel }: ChartTooltipProps)
   return (
     <div className="rounded-lg border border-hairline bg-popover px-3 py-2 text-xs shadow-md">
       <div className="text-muted-foreground">{label}</div>
-      <div className="font-semibold text-primary">{payload[0].value} {valueLabel ?? t('stats.words')}</div>
+      <div className="font-semibold text-primary-text">{payload[0].value} {valueLabel ?? t('stats.words')}</div>
     </div>
   );
 }
 
 /**
- * The language scope selector. PageHeader renders desktop-only (the mobile top
- * bar carries the page name), so the same control is mounted twice: inside the
- * desktop header actions and in a phone-only row below it.
+ * The language scope selector — PageHeader actions at every width (44px+ touch
+ * target, O14), so it is mounted exactly once.
  */
 function LanguageFilter({ value, onChange, languages }: {
   value: string;
@@ -111,7 +113,7 @@ function LanguageFilter({ value, onChange, languages }: {
   const { t } = useTranslation();
   return (
     <Select value={value} onValueChange={(val) => onChange(val ?? 'all')}>
-      <SelectTrigger className="w-full md:min-w-[180px]">
+      <SelectTrigger className="min-h-11 w-full md:min-w-[180px]">
         <Globe className="h-4 w-4" />
         <SelectValue placeholder={t('common.allLanguages')} />
       </SelectTrigger>
@@ -141,24 +143,24 @@ export default function StatsView() {
   // ONE pass over the in-scope vocabulary supplies the KPIs, the status tallies
   // and the per-day buckets every chart reads. (Each chart used to walk the
   // whole list once per day, i.e. O(days × words) work on every render.)
+  // Shared counting (data13 #1): ignored records are excluded from EVERY
+  // number on this page — total, tallies, activity buckets and this-month —
+  // so Stats agrees with Home/Vocabulary (countVocabulary).
   const stats = useMemo(() => {
     const byDay = new Map<number, number>();
     const monthStart = startOfMonth(new Date()).getTime();
-    let known = 0;
-    let learning = 0;
     let createdThisMonth = 0;
     let earliest = Infinity;
     for (const v of vocabList) {
+      if (v.status === 'ignore') continue;
       const created = new Date(v.createdAt);
       const day = startOfDay(created).getTime();
       byDay.set(day, (byDay.get(day) ?? 0) + 1);
       if (day < earliest) earliest = day;
-      if (v.status === 'known') known++;
-      else if (v.status.startsWith('learning')) learning++;
-      // 'new' and 'ignore' are not categories, so they stay out of the tallies.
       if (created.getTime() >= monthStart) createdThisMonth++;
     }
-    return { byDay, known, learning, createdThisMonth, earliest, total: vocabList.length };
+    const counts = countVocabulary(vocabList);
+    return { byDay, known: counts.known, learning: counts.learning, createdThisMonth, earliest, total: counts.total };
   }, [vocabList]);
 
   // Vocabulary Distribution — learning-status categories only. 'new' words are
@@ -285,6 +287,8 @@ export default function StatsView() {
     });
   }, [gamification, vocabulary, texts]);
 
+  // KPI cards — restored original informative set: tinted icon chips over
+  // real metrics (texts, total words, known, learning).
   const kpis = [
     { label: t('stats.kpiTexts'), value: texts.length, sub: t('stats.kpiTextsSub'), icon: BookOpen, chip: 'bg-primary/10', color: 'text-primary' },
     { label: t('stats.kpiTotalWords'), value: stats.total, sub: t('stats.kpiTotalWordsSub'), icon: Table, chip: 'bg-primary/10', color: 'text-primary' },
@@ -301,18 +305,13 @@ export default function StatsView() {
         actions={<LanguageFilter value={langFilter} onChange={setLangFilter} languages={languages} />}
       />
 
-      {/* Phones get the selector in its own row. */}
-      <div className="md:hidden">
-        <LanguageFilter value={langFilter} onChange={setLangFilter} languages={languages} />
-      </div>
-
       {/* KPI cards */}
       <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
         {kpis.map(k => (
-          <Card key={k.label} className="border-hairline bg-card">
+          <Card key={k.label} data-slot="stats-kpi-card" className="min-w-0 border-hairline bg-card">
             <CardContent className="p-4">
               <div className={cn("w-9 h-9 rounded-full flex items-center justify-center", k.chip)}>
-                <k.icon className={cn("h-4 w-4", k.color)} />
+                <k.icon className={cn("h-4 w-4", k.color)} aria-hidden="true" />
               </div>
               <div className="mt-3 text-3xl font-semibold tracking-tight-apple">{formatNumber(k.value, i18n.resolvedLanguage)}</div>
               <div className="mt-1 text-sm font-medium">{k.label}</div>
@@ -322,17 +321,43 @@ export default function StatsView() {
         ))}
       </div>
 
-      {/* Charts */}
-      <div className="grid grid-cols-1 lg:grid-cols-5 gap-4 lg:gap-6">
+      {/* Charts — hierarchy: activity, then distribution, then growth.
+          Every wrapper is min-w-0 + w-full + overflow-hidden (O11). */}
+      <div className="grid min-w-0 grid-cols-1 gap-4 lg:grid-cols-5 lg:gap-6">
+        {/* Activity over time (explicit 14-day period in the description) */}
+        <Card className="min-w-0 overflow-hidden border-hairline bg-card lg:col-span-5">
+          <CardHeader className="px-6 pt-5">
+            <CardTitle className="text-xl font-semibold tracking-tight-apple">{t('stats.recentActivity')}</CardTitle>
+            <CardDescription>{t('stats.wordsAdded', { count: activityTotal })}</CardDescription>
+          </CardHeader>
+          <CardContent className="min-w-0 px-6 pb-6">
+            <div className="h-56 min-w-0 w-full overflow-hidden">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={activityData} barCategoryGap="25%">
+                  <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border)" />
+                  <XAxis dataKey="date" stroke="var(--muted-foreground)" fontSize={12} tickLine={false} axisLine={false} />
+                  <YAxis stroke="var(--muted-foreground)" fontSize={12} tickLine={false} axisLine={false} allowDecimals={false} width={28} />
+                  <Tooltip content={<ChartTooltip />} cursor={{ fill: 'var(--muted)', opacity: 0.15 }} />
+                  <Bar dataKey="newWords" radius={[4, 4, 0, 0]}>
+                    {activityData.map((entry, index) => (
+                      <Cell key={`cell-${index}`} fill={ORANGE} fillOpacity={entry.isToday ? 1 : 0.5} />
+                    ))}
+                  </Bar>
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          </CardContent>
+        </Card>
+
         {/* Vocabulary Distribution */}
-        <Card className="lg:col-span-2 border-hairline bg-card">
+        <Card className="min-w-0 overflow-hidden border-hairline bg-card lg:col-span-5">
           <CardHeader className="px-6 pt-5">
             <CardTitle className="text-xl font-semibold tracking-tight-apple">{t('stats.distribution')}</CardTitle>
             <CardDescription>{t('stats.byStatus')}</CardDescription>
           </CardHeader>
-          <CardContent className="px-6 pb-6">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-6 items-center">
-              <div ref={donutRef} className="relative h-56">
+          <CardContent className="min-w-0 px-6 pb-6">
+            <div className="grid min-w-0 grid-cols-1 items-center gap-6 sm:grid-cols-2">
+              <div ref={donutRef} className="relative h-56 min-w-0 w-full overflow-hidden">
                 <ResponsiveContainer width="100%" height="100%">
                   <PieChart>
                     <Pie
@@ -360,7 +385,7 @@ export default function StatsView() {
                   <span className="text-xs text-muted-foreground">{t('stats.categorized')}</span>
                 </div>
               </div>
-              <div className="space-y-3">
+              <div className="min-w-0 space-y-3">
                 {distribution.map(d => (
                   <div key={d.key} className="flex items-center justify-between gap-3">
                     <span className="flex items-center gap-2 text-sm text-muted-foreground">
@@ -378,54 +403,23 @@ export default function StatsView() {
           </CardContent>
         </Card>
 
-        {/* Recent Activity */}
-        <Card className="lg:col-span-3 border-hairline bg-card">
-          <CardHeader className="px-6 pt-5">
-            <CardTitle className="text-xl font-semibold tracking-tight-apple">{t('stats.recentActivity')}</CardTitle>
-            <CardDescription>{t('stats.wordsAdded', { count: activityTotal })}</CardDescription>
-          </CardHeader>
-          <CardContent className="px-6 pb-6">
-            <div className="h-56">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={activityData} barCategoryGap="25%">
-                  <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border)" />
-                  <XAxis dataKey="date" stroke="var(--muted-foreground)" fontSize={12} tickLine={false} axisLine={false} />
-                  <YAxis stroke="var(--muted-foreground)" fontSize={12} tickLine={false} axisLine={false} allowDecimals={false} width={28} />
-                  <Tooltip content={<ChartTooltip />} cursor={{ fill: 'var(--muted)', opacity: 0.15 }} />
-                  <Bar dataKey="newWords" radius={[4, 4, 0, 0]}>
-                    {activityData.map((entry, index) => (
-                      <Cell key={`cell-${index}`} fill={ORANGE} fillOpacity={entry.isToday ? 1 : 0.5} />
-                    ))}
-                  </Bar>
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          </CardContent>
-        </Card>
-
         {/* Vocabulary Growth */}
-        <Card className="lg:col-span-5 border-hairline bg-card">
+        <Card className="min-w-0 overflow-hidden border-hairline bg-card lg:col-span-5">
           <CardHeader className="px-6 pt-5">
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div>
                 <CardTitle className="text-xl font-semibold tracking-tight-apple">{t('stats.growth')}</CardTitle>
                 <CardDescription>{t('stats.growthSub')}</CardDescription>
               </div>
-              <span className="rounded-full bg-primary/10 px-3 py-1 text-xs font-medium text-primary">
+              <span className="rounded-full bg-primary/10 px-3 py-1 text-xs font-medium text-primary-text">
                 {t('stats.thisMonth', { count: stats.createdThisMonth })}
               </span>
             </div>
           </CardHeader>
-          <CardContent className="px-6 pb-6">
-            <div className="h-64">
+          <CardContent className="min-w-0 px-6 pb-6">
+            <div className="h-64 min-w-0 w-full overflow-hidden">
               <ResponsiveContainer width="100%" height="100%">
                 <AreaChart data={growthData}>
-                  <defs>
-                    <linearGradient id="growthFill" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stopColor={ORANGE} stopOpacity={0.25} />
-                      <stop offset="100%" stopColor={ORANGE} stopOpacity={0} />
-                    </linearGradient>
-                  </defs>
                   <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border)" />
                   <XAxis dataKey="date" stroke="var(--muted-foreground)" fontSize={12} tickLine={false} axisLine={false} />
                   <YAxis stroke="var(--muted-foreground)" fontSize={12} tickLine={false} axisLine={false} allowDecimals={false} width={28} />
@@ -435,7 +429,8 @@ export default function StatsView() {
                     dataKey="total"
                     stroke={ORANGE}
                     strokeWidth={2}
-                    fill="url(#growthFill)"
+                    fill={ORANGE}
+                    fillOpacity={0.12}
                     name={t('stats.kpiTotalWords')}
                     dot={false}
                     activeDot={{ r: 4, strokeWidth: 0, fill: ORANGE }}
@@ -481,7 +476,7 @@ function GamificationSection({
   };
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-5 gap-4 lg:gap-6">
+    <div className="grid min-w-0 grid-cols-1 gap-4 lg:grid-cols-5 lg:gap-6">
       <StreakHeatmap
         weeks={heatmapWeeks}
         currentStreak={currentStreak(gamification.streak, Date.now(), gamification.settings.streakFreeze)}
@@ -503,7 +498,7 @@ function StreakHeatmap({ weeks, currentStreak, longestStreak }: {
   const dows = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
 
   return (
-    <Card className="lg:col-span-5 border-hairline bg-card">
+    <Card className="min-w-0 overflow-hidden border-hairline bg-card lg:col-span-5">
       <CardHeader className="px-6 pt-5">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
@@ -512,7 +507,7 @@ function StreakHeatmap({ weeks, currentStreak, longestStreak }: {
           </div>
           <div className="flex items-center gap-4 text-sm">
             <div className="flex items-center gap-1.5" aria-label={`${t('stats.currentStreak')}: ${currentStreak}`}>
-              <Flame className="h-4 w-4 text-[#E36F1C]" />
+              <Flame className="h-4 w-4 text-[var(--status-1-line)]" />
               <span className="font-mono font-bold tabular-nums">{currentStreak}</span>
               <span className="text-muted-foreground">{t('stats.currentStreak')}</span>
             </div>
@@ -524,8 +519,8 @@ function StreakHeatmap({ weeks, currentStreak, longestStreak }: {
           </div>
         </div>
       </CardHeader>
-      <CardContent className="px-6 pb-6">
-        <div className="flex gap-2 overflow-x-auto pb-2">
+      <CardContent className="min-w-0 px-6 pb-6">
+        <div className="flex max-w-full min-w-0 gap-2 overflow-x-auto pb-2">
           <div className="flex shrink-0 flex-col gap-1 pt-0">
             {dows.map((d, i) => (
               <span key={d} className="flex h-4 items-center font-mono text-[9px] uppercase text-muted-foreground">
@@ -543,7 +538,7 @@ function StreakHeatmap({ weeks, currentStreak, longestStreak }: {
                     className={cn(
                       'h-4 w-4 rounded-[3px] transition-colors',
                       !day.inRange && 'opacity-0',
-                      day.inRange && (day.active ? 'bg-[#E36F1C]' : 'bg-muted'),
+                      day.inRange && (day.active ? 'bg-[var(--status-1-line)]' : 'bg-muted'),
                       day.isToday && 'ring-2 ring-primary',
                     )}
                   />
@@ -558,7 +553,7 @@ function StreakHeatmap({ weeks, currentStreak, longestStreak }: {
             <span>{t('stats.noActivity')}</span>
           </div>
           <div className="flex items-center gap-1.5">
-            <span className="h-3 w-3 rounded-[3px] bg-[#E36F1C]" />
+            <span className="h-3 w-3 rounded-[3px] bg-[var(--status-1-line)]" />
             <span>{t('stats.active')}</span>
           </div>
           <div className="flex items-center gap-1.5">
@@ -574,13 +569,13 @@ function StreakHeatmap({ weeks, currentStreak, longestStreak }: {
 function XpChart({ data }: { data: Array<{ date: string; daily: number; cumulative: number; isToday: boolean }> }) {
   const { t } = useTranslation();
   return (
-    <Card className="lg:col-span-3 border-hairline bg-card">
+    <Card className="min-w-0 overflow-hidden border-hairline bg-card lg:col-span-3">
       <CardHeader className="px-6 pt-5">
         <CardTitle className="text-xl font-semibold tracking-tight-apple">{t('stats.xpOverTime')}</CardTitle>
         <CardDescription>{t('stats.last90Days')}</CardDescription>
       </CardHeader>
-      <CardContent className="px-6 pb-6">
-        <div className="h-64" role="img" aria-label={`${t('stats.cumulativeXp')}: ${data[data.length - 1]?.cumulative ?? 0}`}>
+      <CardContent className="min-w-0 px-6 pb-6">
+        <div className="h-64 min-w-0 w-full overflow-hidden" role="img" aria-label={`${t('stats.cumulativeXp')}: ${data[data.length - 1]?.cumulative ?? 0}`}>
           <ResponsiveContainer width="100%" height="100%">
             <ComposedChart data={data}>
               <defs>
@@ -590,7 +585,7 @@ function XpChart({ data }: { data: Array<{ date: string; daily: number; cumulati
                 </linearGradient>
               </defs>
               <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border)" />
-              <XAxis dataKey="date" stroke="var(--muted-foreground)" fontSize={11} tickLine={false} axisLine={false} interval={Math.ceil(data.length / 8)} />
+              <XAxis dataKey="date" stroke="var(--muted-foreground)" fontSize={11} tickLine={false} axisLine={false} minTickGap={48} />
               <YAxis stroke="var(--muted-foreground)" fontSize={11} tickLine={false} axisLine={false} allowDecimals={false} width={32} />
               <Tooltip content={<ChartTooltip valueLabel="XP" />} cursor={{ fill: 'var(--muted)', opacity: 0.15 }} />
               <Area
@@ -626,7 +621,7 @@ function GoalRing({ goal, label, period, labels }: {
   const pct = goal.target > 0 ? Math.min(1, goal.current / goal.target) : 0;
   const isComplete = goal.completed || pct >= 1;
   return (
-    <Card className={cn('border-hairline bg-card', isComplete && 'ring-1 ring-green-500/30')}>
+    <Card className={cn('min-w-0 border-hairline bg-card', isComplete && 'ring-1 ring-green-500/30')}>
       <CardContent className="flex items-center gap-4 p-5">
         <div className="relative size-16 shrink-0">
           <svg viewBox="0 0 100 100" className="size-full -rotate-90" aria-hidden="true">
@@ -664,7 +659,7 @@ function GoalsProgress({ daily, weekly, goalLabels }: {
 }) {
   const { t } = useTranslation();
   return (
-    <div className="lg:col-span-2 flex flex-col gap-4">
+    <div className="flex min-w-0 flex-col gap-4 lg:col-span-2">
       <GoalRing goal={daily} label={t('stats.dailyGoal')} period="daily" labels={goalLabels} />
       <GoalRing goal={weekly} label={t('stats.weeklyGoal')} period="weekly" labels={goalLabels} />
     </div>
@@ -675,24 +670,40 @@ function AchievementsGallery({ achievements }: {
   achievements: AchievementView[];
 }) {
   const { t } = useTranslation();
+  const [collapsed, setCollapsed] = useState(true);
   const categories = ['streak', 'words', 'review', 'level', 'special'];
   const unlockedCount = achievements.filter(a => a.unlocked).length;
 
   return (
-    <Card className="lg:col-span-5 border-hairline bg-card">
+    <Card className="min-w-0 overflow-hidden border-hairline bg-card lg:col-span-5">
       <CardHeader className="px-6 pt-5">
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div>
             <CardTitle className="text-xl font-semibold tracking-tight-apple">{t('stats.achievements')}</CardTitle>
             <CardDescription>{t('stats.achievementsDesc')}</CardDescription>
           </div>
-          <span className="flex items-center gap-1.5 rounded-full bg-primary/10 px-3 py-1 text-xs font-medium text-primary">
-            <Zap className="h-3.5 w-3.5" />
-            {unlockedCount} / {achievements.length}
-          </span>
+          <div className="flex items-center gap-1">
+            <span className="flex items-center gap-1.5 rounded-full bg-primary/10 px-3 py-1 text-xs font-medium text-primary-text">
+              <Zap className="h-3.5 w-3.5" />
+              {unlockedCount} / {achievements.length}
+            </span>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="min-h-11 min-w-11"
+              aria-expanded={!collapsed}
+              aria-label={t('stats.achievements')}
+              onClick={() => setCollapsed(c => !c)}
+            >
+              <ChevronDown className={cn('h-4 w-4 transition-transform', !collapsed && 'rotate-180')} />
+            </Button>
+          </div>
         </div>
       </CardHeader>
-      <CardContent className="space-y-6 px-6 pb-6">
+      {!collapsed && (
+      <CardContent className="min-w-0 px-6 pb-6">
+        <div className="space-y-6">
         {categories.map(cat => {
           const items = achievements.filter(a => a.category === cat);
           if (items.length === 0) return null;
@@ -733,7 +744,7 @@ function AchievementsGallery({ achievements }: {
                             </div>
                           )}
                           {ach.unlocked && ach.xpReward && (
-                            <p className="mt-2 font-mono text-xs text-primary">+{ach.xpReward} XP</p>
+                            <p className="mt-2 font-mono text-xs text-primary-text">+{ach.xpReward} XP</p>
                           )}
                         </div>
                       </div>
@@ -744,7 +755,9 @@ function AchievementsGallery({ achievements }: {
             </div>
           );
         })}
+        </div>
       </CardContent>
+      )}
     </Card>
   );
 }

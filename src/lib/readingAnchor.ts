@@ -26,6 +26,36 @@ export const firstVisibleWordElement = (
   return spans.length > 0 ? spans[spans.length - 1] : null;
 };
 
+/**
+ * The last word element (matching `selector`) at least partly inside the
+ * scroller's viewport — the far end of what the user has actually seen.
+ * Readers use its end offset as the monotonic furthest-reached position
+ * (see lib/readingProgress), so scrolling to the bottom of a long text
+ * records real progress even though the top-of-viewport anchor is far
+ * behind it. Falls back to the final word when scrolled past the end.
+ */
+export const lastVisibleWordElement = (
+  scroller: HTMLElement,
+  container: HTMLElement,
+  selector: string,
+): HTMLElement | null => {
+  const rect = scroller.getBoundingClientRect();
+  const spans = container.querySelectorAll<HTMLElement>(selector);
+  for (let i = spans.length - 1; i >= 0; i--) {
+    if (spans[i].getBoundingClientRect().top < rect.bottom) return spans[i];
+  }
+  return spans.length > 0 ? spans[0] : null;
+};
+
+/**
+ * Text inside an injected chapter-title heading (`data-injected-heading`,
+ * see lib/chapterHtml) is display-only: it is not part of the document's
+ * text, so anchor offsets skip it entirely — a resume position saved with
+ * or without the injected title maps to the same document offset.
+ */
+const isInjectedText = (text: Text): boolean =>
+  !!text.parentElement?.closest('[data-injected-heading]');
+
 /** Character offset of `target` within the rendered text of `root`. */
 export const textOffsetOf = (root: HTMLElement, target: Element): number => {
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
@@ -33,8 +63,10 @@ export const textOffsetOf = (root: HTMLElement, target: Element): number => {
   let node = walker.nextNode();
   while (node) {
     const text = node as Text;
-    if (target.contains(text)) return offset;
-    offset += text.data.length;
+    if (!isInjectedText(text)) {
+      if (target.contains(text)) return offset;
+      offset += text.data.length;
+    }
     node = walker.nextNode();
   }
   return offset;
@@ -51,6 +83,10 @@ export const elementAtTextOffset = (
   let node = walker.nextNode();
   while (node) {
     const text = node as Text;
+    if (isInjectedText(text)) {
+      node = walker.nextNode();
+      continue;
+    }
     const next = acc + text.data.length;
     if (offset < next) {
       const el = text.parentElement?.closest(selector) as HTMLElement | null;

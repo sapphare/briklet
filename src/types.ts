@@ -1,5 +1,32 @@
 export type LearningStatus = 'new' | 'learning-1' | 'learning-2' | 'learning-3' | 'known' | 'ignore';
 
+/** Canonical per-language review eligibility policy (BRK-04, schema v11).
+    Missing/unknown entries resolve to DEFAULT_REVIEW_POLICY. */
+export type ReviewPolicy = 'parents-only' | 'forms-only' | 'both';
+
+export const DEFAULT_REVIEW_POLICY: ReviewPolicy = 'both';
+
+/** Persisted Review status filter: the aggregate 'learning' matches
+    learning-1/2/3; the single levels remain valid legacy saved values. */
+export type ReviewStatusFilter =
+  | 'all'
+  | 'learning'
+  | 'new'
+  | 'learning-1'
+  | 'learning-2'
+  | 'learning-3'
+  | 'known';
+
+/** A surface form encountered in text, recorded on its owning entry
+    (BRK-04). Metadata only — never a review card of its own. */
+export interface EncounteredForm {
+  /** Surface form as encountered (display-preserving, e.g. "quieras"). */
+  form: string;
+  sourceTextId?: string;
+  context?: string; // ≤ 300 chars
+  addedAt: number;
+}
+
 /**
  * Word-processing status of a text — how much of its vocabulary has been
  * marked/classified. This is NOT reading position: it is driven entirely by
@@ -10,6 +37,9 @@ export type BookCompletion = 'not-started' | 'in-progress' | 'finished';
 
 /** Library completion filter — 'all' plus the three word-processing states. */
 export type LibraryCompletionFilter = 'all' | BookCompletion;
+
+/** Library presentation: bookshelf grid (default) or compact list rows. */
+export type LibraryLayout = 'grid' | 'list';
 
 /**
  * Screen-specific list filter selections, persisted with the app state so each
@@ -23,7 +53,9 @@ export interface ViewPreferences {
   vocabularyLanguage: string;              // 'all' | language id
   vocabularyStatus: string;                // 'all' | LearningStatus
   reviewLanguage: string;                  // 'all' | language id
-  reviewStatus: string;                    // 'all' | LearningStatus
+  reviewStatus: ReviewStatusFilter;        // aggregate 'learning' + legacy levels
+  reviewDueOnly: boolean;                  // only due cards enter the session (default true)
+  reviewSessionLimit: number;              // 0 | 10 | 20 | 50 | 100 (0 = all available)
   statsLanguage: string;                   // 'all' | language id
 }
 
@@ -49,7 +81,11 @@ export interface WordAnnotation {
   status: LearningStatus;
   language: string;
   sourceTextId?: string;
-  parentWord?: string; // Link to a base form/lemma
+  parentWord?: string; // Display/legacy mirror of the parent's word
+  /** Authoritative same-language parent link by entry id (BRK-04). */
+  parentId?: string;
+  /** Encountered surface forms recorded on this entry (BRK-04, max 20). */
+  forms?: EncounteredForm[];
   usageContext?: string; // User-added context about how the word was used
   // Spaced-repetition scheduling (SM-2 style)
   repetitions?: number;    // consecutive correct answers
@@ -87,6 +123,14 @@ export interface TextContent {
   updatedAt: number;
 }
 
+/**
+ * Reading status of a text — how far the user has actually READ. Distinct
+ * from BookCompletion above (vocabulary word-classification coverage): a
+ * fully skimmed text can be 'completed' here with little vocabulary marked,
+ * and vice versa. Opening a text never advances this past 'not-started'.
+ */
+export type ReadingStatus = 'not-started' | 'in-progress' | 'completed';
+
 /** Where the user left off in a text (for resume-on-open). */
 export interface ReadingProgress {
   chapterIndex: number; // -1 = flat/token mode, >= 0 = chapter reader
@@ -100,6 +144,17 @@ export interface ReadingProgress {
    * reader falls back to scrollTop / pageIndex.
    */
   anchor?: number;
+  /**
+   * Monotonic furthest progress (never moves backwards when the user scrolls
+   * up): the largest global character offset reached (within the text, or
+   * across chapters for chaptered books) and its 0..100 percent. Authored by
+   * lib/readingProgress.mergeReadingProgress; absent on older saved states,
+   * where deriveReadingState falls back to anchor-derived math.
+   */
+  furthestAnchor?: number;    // monotonic furthest global character offset reached
+  progressPercent?: number;   // monotonic 0..100 furthest meaningful progress reached
+  status?: ReadingStatus;     // 'not-started' | 'in-progress' | 'completed'
+  completedAt?: number;       // epoch ms when completed
   updatedAt: number;
 }
 
@@ -117,12 +172,30 @@ export interface LanguageConfig {
   dictionaryUrlTemplate?: string;
 }
 
+/**
+ * Homepage "Reading Atmosphere" choice. Decoration only — the reader never
+ * reads this. `customImage` is a bounded raster data URL (see
+ * lib/atmosphere.ts); remote/SVG values are dropped on load/import.
+ * Optional on AppSettings so older saved states compile as-is; migrations
+ * and normalization fill the 'match' default (see lib/atmosphere.ts).
+ */
+export interface AtmosphereSettings {
+  mode: 'match' | 'custom' | 'neutral' | 'minimal';
+  customImage: string | null;
+  intensity: number; // 0-100, background visibility
+  darkness: number; // 0-100, overlay darkness over the background
+}
+
 export interface AppSettings {
   ai: AiSettings;
   fontSize: number;
   lineHeight: number;
   useBookFont: boolean; // apply the book's embedded font in the chapter reader when one exists
   readerMode: 'paged' | 'scrolled'; // chapter reader layout: fixed-height pages or continuous scroll
+  /** Library layout memory ('grid' bookshelf default). Optional in the type
+      so older saved states compile as-is; migrations/normalization fill
+      'grid' for anything missing or unrecognized (see lib/preferences.ts). */
+  libraryLayout?: LibraryLayout;
   doubleTapAction: DoubleTapAction;
   ankiExportFields: {
     definition: boolean;
@@ -132,10 +205,10 @@ export interface AppSettings {
   };
   /** Desktop: collapse the sidebar to an icons-only rail (persisted). */
   sidebarCollapsed: boolean;
-  /** Hide parent/lemma rows from the Vocabulary list and the Review deck —
-      the lemma stays in storage (providing the family translation) but is
-      not listed/reviewed separately from its inflected forms. */
-  hideParentWords: boolean;
+  /** Per-language review policy (BRK-04, v11). Missing language resolves to
+      DEFAULT_REVIEW_POLICY ('both'). The legacy global `hideParentWords`
+      switch is retired here; v10→v11 migration maps it to 'forms-only'. */
+  reviewPolicyByLanguage: Record<string, ReviewPolicy>;
   /** Default language for new texts, new vocabulary entries, and new reading
       sessions — set from Settings so it persists and is independent of the
       per-screen list filters. Falls back to the first configured language
@@ -144,6 +217,9 @@ export interface AppSettings {
   /** Interface locale (i18next). Unset on a fresh install → the browser
       language is used; migrations stamp existing states with 'en'. */
   uiLocale?: UiLocale;
+  /** Homepage atmosphere (see lib/atmosphere.ts). Absent on older saved
+      states → the 'match' default with neutral-safe fallbacks. */
+  atmosphere?: AtmosphereSettings;
 }
 
 export type StreakAction =
@@ -238,6 +314,11 @@ export interface AppState {
   vocabulary: Record<string, WordAnnotation>;
   languages: LanguageConfig[];
   settings: AppSettings;
+  /** Recency stamp (ms) for `settings`: written on every settings change so
+      hydration can prefer a newer localStorage mirror whose best-effort
+      IndexedDB write was cut off by a fast close. Missing on older states is
+      treated as 0 (oldest); see lib/persistMerge.ts. */
+  settingsUpdatedAt?: number;
   /** Persisted per-screen list filters (not transient UI state). */
   preferences: ViewPreferences;
   readingProgress: Record<string, ReadingProgress>;

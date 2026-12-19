@@ -94,7 +94,7 @@ export default function UserGuide({ defaultOpen = false, className }: UserGuideP
   const { t } = useTranslation();
 
   return (
-    <section className={cn('overflow-hidden rounded-xl border border-hairline bg-card ring-1 ring-foreground/10', className)}>
+    <section className={cn('overflow-hidden rounded-xl border border-border bg-card', className)}>
       <button
         type="button"
         onClick={() => setOpen(v => !v)}
@@ -127,7 +127,7 @@ export default function UserGuide({ defaultOpen = false, className }: UserGuideP
             <div className="space-y-6 border-t border-hairline px-4 py-5 md:px-5">
               {/* Core loop */}
               <div className="space-y-3">
-                <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">{t('guide.gettingStarted')}</h4>
+                <h4 className="text-[13px] font-semibold leading-[18px] text-muted-foreground">{t('guide.gettingStarted')}</h4>
                 <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
                   {STEPS.map(({ icon: Icon, title, text }, i) => (
                     <div key={title} className="rounded-xl border border-hairline bg-muted/30 p-3.5">
@@ -147,7 +147,7 @@ export default function UserGuide({ defaultOpen = false, className }: UserGuideP
 
               {/* Reading controls — device specific */}
               <div className="space-y-3">
-                <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">{t('guide.whileYouRead')}</h4>
+                <h4 className="text-[13px] font-semibold leading-[18px] text-muted-foreground">{t('guide.whileYouRead')}</h4>
 
                 {/* Touch */}
                 <div className="touch-only-hint rounded-xl border border-hairline bg-muted/30 p-3.5">
@@ -214,7 +214,7 @@ export default function UserGuide({ defaultOpen = false, className }: UserGuideP
 
               {/* Features tour */}
               <div className="space-y-3">
-                <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">{t('guide.features')}</h4>
+                <h4 className="text-[13px] font-semibold leading-[18px] text-muted-foreground">{t('guide.features')}</h4>
                 <div className="grid gap-x-4 gap-y-4 sm:grid-cols-2 lg:grid-cols-3">
                   {FEATURES.map(({ icon: Icon, title, text }) => (
                     <div key={title} className="flex items-start gap-3">

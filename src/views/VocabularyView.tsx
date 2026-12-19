@@ -11,6 +11,7 @@ import {
   TableRow 
 } from '../components/ui/table';
 import { Input } from '../components/ui/input';
+import SearchField from '../components/SearchField';
 import { Button } from '../components/ui/button';
 import { 
   Select, 
@@ -28,7 +29,7 @@ import {
   DropdownMenuSeparator, 
   DropdownMenuTrigger 
 } from '../components/ui/dropdown-menu';
-import {  Search,
+import {
   ChevronDown,
   Download,
   Filter,
@@ -56,7 +57,9 @@ import { format } from 'date-fns';
 import { dateFnsLocale } from '../lib/intlFormat';
 import { statusColors, statusLabelKey, statusDotColors } from '../lib/status';
 import { isPhrase } from '../lib/phrases';
-import { resolveTranslation, parentWordKeys } from '../lib/vocab';
+import { resolveTranslation, countVocabulary } from '../lib/vocab';
+import { foldForLookup } from '../lib/fold';
+import { selectReviewQueue } from '../lib/reviewQueue';
 import { isRtlLanguage } from '../lib/rtl';
 import AiCardsDialog from '../components/AiCardsDialog';
 import PageHeader from '../components/PageHeader';
@@ -72,6 +75,12 @@ import {
   DialogHeader,
   DialogTitle,
 } from '../components/ui/dialog';
+
+const formatSavedForms = (forms?: WordAnnotation['forms']) => {
+  if (!forms || forms.length === 0) return null;
+  const preview = forms.slice(0, 3).map(f => f.form).join(', ');
+  return forms.length > 3 ? `${preview} +${forms.length - 3}` : preview;
+};
 
 type SortConfig = { key: keyof WordAnnotation; direction: 'asc' | 'desc' } | null;
 
@@ -99,18 +108,18 @@ function RowActions({ item, onEdit }: { item: WordAnnotation; onEdit: (item: Wor
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button variant="ghost" size="icon" className="h-9 w-9 md:h-8 md:w-8" aria-label={t('vocab.actionsFor', { word: item.word })}>
+        <Button variant="ghost" size="icon" className="h-11 w-11 shrink-0" aria-label={t('vocab.actionsFor', { word: item.word })}>
           <MoreHorizontal className="h-4 w-4" />
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end">
         <DropdownMenuGroup>
           <DropdownMenuLabel>{t('vocab.actions')}</DropdownMenuLabel>
-          <DropdownMenuItem onClick={() => onEdit(item)}>
+          <DropdownMenuItem className="min-h-11" onClick={() => onEdit(item)}>
             <Pencil className="h-4 w-4 mr-2" />
             {t('common.edit')}
           </DropdownMenuItem>
-          <DropdownMenuItem onClick={() => {
+          <DropdownMenuItem className="min-h-11" onClick={() => {
             if (lang?.dictionaryUrlTemplate) {
               window.open(lang.dictionaryUrlTemplate.replace('{word}', encodeURIComponent(item.word.toLowerCase())), '_blank');
             }
@@ -119,7 +128,7 @@ function RowActions({ item, onEdit }: { item: WordAnnotation; onEdit: (item: Wor
             {t('common.dictionary')}
           </DropdownMenuItem>
           <DropdownMenuSeparator />
-          <DropdownMenuItem className="text-destructive" onClick={() => {
+          <DropdownMenuItem className="min-h-11 text-destructive" onClick={() => {
             deleteWord(item.word, item.language);
             addToast(t('toasts.wordDeleted'), 'info');
           }}>
@@ -158,14 +167,14 @@ function SortButton({ label, sortKey, sortConfig, onSort }: {
 }) {
   const active = sortConfig?.key === sortKey;
   return (
-    <Button variant="ghost" className="p-0 hover:bg-transparent font-medium gap-1.5 text-foreground" onClick={() => onSort(sortKey)}>
+    <Button variant="ghost" className="min-h-11 px-1 hover:bg-transparent font-medium gap-1.5 text-foreground" onClick={() => onSort(sortKey)}>
       {label}
       {active ? (
         sortConfig.direction === 'asc'
-          ? <ArrowUp className="h-3.5 w-3.5 text-primary" />
-          : <ArrowDown className="h-3.5 w-3.5 text-primary" />
+          ? <ArrowUp className="h-4 w-4 text-primary" />
+          : <ArrowDown className="h-4 w-4 text-primary" />
       ) : (
-        <ArrowUpDown className="h-3.5 w-3.5 text-muted-foreground" />
+        <ArrowUpDown className="h-4 w-4 text-muted-foreground" />
       )}
     </Button>
   );
@@ -177,7 +186,7 @@ interface VocabularyViewProps {
 }
 
 export default function VocabularyView({ onConfigureAi }: VocabularyViewProps = {}) {
-  const { vocabulary, languages, texts, saveWord, settings, updateSettings, preferences, updatePreferences } = useApp();
+  const { vocabulary, languages, texts, saveWord, settings, preferences, updatePreferences } = useApp();
   const { addToast } = useToast();
   const { t, i18n } = useTranslation();
   // Transient: search text is deliberately NOT persisted.
@@ -209,34 +218,45 @@ export default function VocabularyView({ onConfigureAi }: VocabularyViewProps = 
     [languages],
   );
 
-  // Summary strip counts. 'new' words are the not-yet-seen default state, not a
-  // category — they count toward the total but have no labeled bucket of their
-  // own. Parent/lemma entries are excluded when "hide parent words" is on (same
-  // as the list), and the whole strip follows the Language filter so the
-  // numbers always describe the words currently in view.
+  // Summary strip counts — shared definition (data13 #1, countVocabulary):
+  // the total EXCLUDES ignored records (they keep their dedicated count and
+  // the Show-ignored filter below still governs the rows). 'new' words are
+  // the not-yet-seen default state, not a category — counted in the total,
+  // no labeled bucket. Every stored entry stays listed (review policy only
+  // affects review eligibility, never dictionary visibility), and the strip
+  // follows the Language filter so the numbers describe the words in view.
   const summary = useMemo(() => {
-    const parents = settings.hideParentWords ? parentWordKeys(vocabulary) : null;
     const visible = vocabList.filter(v =>
-      (langFilter === 'all' || v.language === langFilter) &&
-      (!parents || !parents.has(`${v.word.toLowerCase()}_${v.language}`)),
+      (langFilter === 'all' || v.language === langFilter),
     );
-    const learning = visible.filter(v => v.status.startsWith('learning')).length;
-    const known = visible.filter(v => v.status === 'known').length;
-    const ignored = visible.filter(v => v.status === 'ignore').length;
-    return { total: visible.length, learning, known, ignored };
-  }, [vocabList, settings.hideParentWords, vocabulary, langFilter]);
+    const counts = countVocabulary(visible);
+    return { total: counts.total, learning: counts.learning, known: counts.known, ignored: counts.ignored };
+  }, [vocabList, vocabulary, langFilter]);
+
+  // "Due for review" under the persisted review filters + policies (BRK-02):
+  // the shared selector, clearly separate from the vocabulary totals above.
+  const reviewDueCount = useMemo(
+    () => selectReviewQueue({ vocabulary, settings, preferences, languages }).counts.due,
+    [vocabulary, settings, preferences, languages],
+  );
 
   const filteredVocab = useMemo(() => {
-    const parents = settings.hideParentWords ? parentWordKeys(vocabulary) : null;
     return vocabList.filter(item => {
-      const matchesSearch = item.word.toLowerCase().includes(searchQuery.toLowerCase()) ||
-                           resolveTranslation(vocabulary, item).toLowerCase().includes(searchQuery.toLowerCase()) ||
-                           (item.parentWord && item.parentWord.toLowerCase().includes(searchQuery.toLowerCase()));
+      const qLower = searchQuery.toLowerCase();
+      const qFolded = searchQuery.trim() ? foldForLookup(searchQuery, item.language) : '';
+      const matchesForms = Array.isArray(item.forms) && item.forms.some(f => {
+        if (!f?.form) return false;
+        return f.form.toLowerCase().includes(qLower)
+          || (qFolded.length > 0 && foldForLookup(f.form, item.language).includes(qFolded));
+      });
+      const matchesSearch = item.word.toLowerCase().includes(qLower) ||
+                           resolveTranslation(vocabulary, item).toLowerCase().includes(qLower) ||
+                           (item.parentWord && item.parentWord.toLowerCase().includes(qLower)) ||
+                           matchesForms;
       const matchesLang = langFilter === 'all' || item.language === langFilter;
       const matchesStatus = statusFilter === 'all' || item.status === statusFilter;
       const matchesIgnored = showIgnored || item.status !== 'ignore';
-      const matchesParents = !parents || !parents.has(`${item.word.toLowerCase()}_${item.language}`);
-      return matchesSearch && matchesLang && matchesStatus && matchesIgnored && matchesParents;
+      return matchesSearch && matchesLang && matchesStatus && matchesIgnored;
     }).sort((a, b) => {
       if (!sortConfig) return b.updatedAt - a.updatedAt;
 
@@ -274,12 +294,12 @@ export default function VocabularyView({ onConfigureAi }: VocabularyViewProps = 
       if (strA > strB) return direction === 'asc' ? 1 : -1;
       return 0;
     });
-  }, [vocabList, vocabulary, languages, searchQuery, langFilter, statusFilter, showIgnored, sortConfig, settings.hideParentWords]);
+  }, [vocabList, vocabulary, languages, searchQuery, langFilter, statusFilter, showIgnored, sortConfig]);
 
   // A new filter/search/sort starts the batch over from the top.
   useEffect(() => {
     setVisibleCount(PAGE_SIZE);
-  }, [searchQuery, langFilter, statusFilter, showIgnored, sortConfig, settings.hideParentWords]);
+  }, [searchQuery, langFilter, statusFilter, showIgnored, sortConfig]);
 
   const visibleVocab = useMemo(
     () => filteredVocab.slice(0, visibleCount),
@@ -339,7 +359,13 @@ export default function VocabularyView({ onConfigureAi }: VocabularyViewProps = 
     link.style.visibility = 'hidden';
     document.body.appendChild(link);
     link.click();
-    document.body.removeChild(link);
+    // Deferred cleanup as one unit (same contract as backup downloads):
+    // synchronous removal + never-revoked object URLs can cancel/leak the
+    // just-started download in async-start engines.
+    setTimeout(() => {
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+    }, 5000);
     addToast(t('toasts.exportedCsv', { count: filteredVocab.length }));
   };
 
@@ -351,23 +377,44 @@ export default function VocabularyView({ onConfigureAi }: VocabularyViewProps = 
         subtitle={t('vocab.subtitle')}
         actions={(
           <>
-            <Button variant="outline" className="gap-2" onClick={() => setIsAddDialogOpen(true)}>
+            <Button className="max-sm:flex-1 min-h-11 gap-2" onClick={() => setIsAddDialogOpen(true)}>
               <Plus className="h-4 w-4" />
               {t('vocab.addWord')}
             </Button>
-            <Button variant="outline" className="gap-2" onClick={() => setIsCardsOpen(true)}>
+            <Button variant="outline" className="hidden min-h-11 gap-2 sm:inline-flex" onClick={() => setIsCardsOpen(true)}>
               <Sparkles className="h-4 w-4" />
               {t('vocab.generateCardsWithAi')}
             </Button>
-            <Button className="gap-2" onClick={exportToAnki}>
-              <Download className="h-4 w-4" />
-              {t('vocab.exportAnki')}
-            </Button>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button variant="outline" size="icon" className="min-h-11 min-w-11 shrink-0" aria-label={t('vocab.moreActions')}>
+                  <MoreHorizontal className="h-4 w-4" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                <DropdownMenuItem className="min-h-11" onClick={() => setIsCardsOpen(true)}>
+                  <Sparkles className="h-4 w-4 mr-2" />
+                  {t('vocab.generateCardsWithAi')}
+                </DropdownMenuItem>
+                <DropdownMenuItem className="min-h-11" onClick={exportToAnki}>
+                  <Download className="h-4 w-4 mr-2" />
+                  {t('vocab.exportAnkiCsv')}
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
           </>
         )}
       />
 
-      {/* 2. Filters + actions */}
+      {/* Sticky page search — shared SearchField, a direct PageLayout child
+          so it stays stuck through the whole list. */}
+      <SearchField
+        placeholder={t('vocab.searchPlaceholder')}
+        value={searchQuery}
+        onValueChange={setSearchQuery}
+      />
+
+      {/* 2. Filters */}
       <div className="flex flex-col gap-4 rounded-xl border border-border/70 bg-card p-4">
         {/* md:flex-wrap: at narrow desktop widths the action buttons wrap to
             their own row below the filters instead of colliding with the
@@ -380,17 +427,6 @@ export default function VocabularyView({ onConfigureAi }: VocabularyViewProps = 
               non-shrinking lets the OUTER flex-wrap drop the actions to their
               own row at narrow desktop widths; this group wraps internally. */}
           <div className="flex flex-1 flex-col gap-3 md:flex-row md:flex-wrap md:items-center">
-            {/* Shared-radius search input — full width on mobile */}
-            <div className="relative w-full md:w-72">
-              <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-              <Input 
-                placeholder={t('vocab.searchPlaceholder')}
-                className="pl-10"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-              />
-            </div>
-
             {/* Stack on narrow phones so long labels never squeeze or clip. */}
             <div className="flex w-full flex-col gap-3 sm:flex-row md:w-auto">
               <div className="flex-1 md:flex-none min-w-0">
@@ -429,51 +465,18 @@ export default function VocabularyView({ onConfigureAi }: VocabularyViewProps = 
             </div>
           </div>
 
-          {/* Mobile actions — Add + overflow menu (Export lives inside, it's a rare action) */}
-          <div className="flex md:hidden items-center gap-2">
-            <Button variant="outline" className="flex-1 gap-2" onClick={() => setIsAddDialogOpen(true)}>
-              <Plus className="h-4 w-4" />
-              {t('vocab.addWord')}
-            </Button>
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <Button variant="outline" size="icon" className="h-11 w-11 rounded-full" aria-label={t('vocab.moreActions')}>
-                  <MoreHorizontal className="h-4 w-4" />
-                </Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
-                <DropdownMenuItem className="min-h-11" onClick={() => setIsCardsOpen(true)}>
-                  <Sparkles className="h-4 w-4 mr-2" />
-                  {t('vocab.generateCardsWithAi')}
-                </DropdownMenuItem>
-                <DropdownMenuItem onClick={exportToAnki}>
-                  <Download className="h-4 w-4 mr-2" />
-                  {t('vocab.exportAnkiCsv')}
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
-          </div>
-
         </div>
 
-        <div className="flex flex-wrap items-center gap-x-6 gap-y-3 border-t border-border/60 pt-4">
-          <div className="flex items-center gap-2">
-            <Label htmlFor="show-ignored" className="text-sm font-medium cursor-pointer">{t('vocab.showIgnored')}</Label>
+        <div className="flex flex-wrap items-center gap-x-6 gap-y-1 border-t border-border/60 pt-2">
+          <div className="flex min-h-11 items-center gap-2">
+            <Label htmlFor="show-ignored" className="cursor-pointer text-sm font-medium">{t('vocab.showIgnored')}</Label>
             <Switch id="show-ignored" checked={showIgnored} onCheckedChange={setShowIgnored} />
-          </div>
-          <div className="flex items-center gap-2">
-            <Label htmlFor="hide-parent-words" className="text-sm font-medium cursor-pointer">{t('vocab.hideParentWords')}</Label>
-            <Switch
-              id="hide-parent-words"
-              checked={settings.hideParentWords}
-              onCheckedChange={(val) => updateSettings({ hideParentWords: val })}
-            />
           </div>
         </div>
       </div>
 
-      {/* 3. Vocabulary summary — desktop strip (card) / mobile compact wrapped row (no card) */}
-      <div className="hidden flex-wrap items-center gap-x-4 gap-y-2 rounded-xl border border-border/70 bg-card px-5 py-3 md:flex">
+      {/* 3. Vocabulary summary counts — inline at every width, no extra card */}
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2 px-1 text-sm">
         <div className="flex items-baseline gap-2">
           <span className="text-sm text-muted-foreground">{t('vocab.totalWords')}</span>
           <span className="text-sm font-semibold">{summary.total}</span>
@@ -496,24 +499,11 @@ export default function VocabularyView({ onConfigureAi }: VocabularyViewProps = 
           <span className="text-sm text-muted-foreground">{t('vocab.ignored')}</span>
           <span className="text-sm font-semibold">{summary.ignored}</span>
         </div>
-      </div>
-
-      {/* Mobile summary — compact wrapped row, no surrounding card */}
-      <div className="md:hidden flex flex-wrap items-center gap-x-4 gap-y-1.5 text-sm">
-        <span className="text-foreground">
-          <span className="font-semibold">{summary.total}</span>{' '}
-          <span className="text-muted-foreground">{t('vocab.wordsLabel', { count: summary.total })}</span>
-        </span>
-        <span className="flex items-center gap-1.5">
-          <span className={cn("h-2 w-2 rounded-full", statusDotColors['learning-1'])} />
-          <span className="font-semibold">{summary.learning}</span>
-          <span className="text-muted-foreground">{t('vocab.learning').toLocaleLowerCase(i18n.resolvedLanguage)}</span>
-        </span>
-        <span className="flex items-center gap-1.5">
-          <span className={cn("h-2 w-2 rounded-full", statusDotColors['known'])} />
-          <span className="font-semibold">{summary.known}</span>
-          <span className="text-muted-foreground">{t('vocab.known').toLocaleLowerCase(i18n.resolvedLanguage)}</span>
-        </span>
+        <span className="h-4 w-px bg-border/60" aria-hidden />
+        <div className="flex items-baseline gap-2" data-slot="vocab-due-count">
+          <span className="text-sm text-muted-foreground">{t('review.metricDue')}:</span>
+          <span className="text-sm font-semibold">{reviewDueCount}</span>
+        </div>
       </div>
 
       {/* Add a word or a multi-word phrase manually */}
@@ -576,8 +566,8 @@ export default function VocabularyView({ onConfigureAi }: VocabularyViewProps = 
       {/* Desktop table — the mobile list below replaces it below md (exactly
           one of the two is mounted; see useIsDesktop). */}
       {isDesktop && (
-      <div className="overflow-hidden rounded-xl border border-border/70 bg-card">
-        <Table className="[&_td]:py-2.5">
+      <div className="min-w-0 overflow-hidden rounded-xl border border-border/70 bg-card">
+        <Table className="[&_td]:py-1.5">
           <TableHeader>
             <TableRow className="border-b border-hairline bg-muted/20">
               <TableHead className="w-[220px]">
@@ -586,19 +576,13 @@ export default function VocabularyView({ onConfigureAi }: VocabularyViewProps = 
               <TableHead className="w-[220px]">
                 <SortButton label={t('vocab.columnTranslation')} sortKey="translation" sortConfig={sortConfig} onSort={handleSort} />
               </TableHead>
-              <TableHead className="w-[140px]">
-                <SortButton label={t('vocab.columnParent')} sortKey="parentWord" sortConfig={sortConfig} onSort={handleSort} />
-              </TableHead>
               <TableHead className="w-[110px]">
                 <SortButton label={t('vocab.columnStatus')} sortKey="status" sortConfig={sortConfig} onSort={handleSort} />
               </TableHead>
               <TableHead className="w-[110px]">
                 <SortButton label={t('vocab.columnLanguage')} sortKey="language" sortConfig={sortConfig} onSort={handleSort} />
               </TableHead>
-              <TableHead className="hidden md:table-cell w-[140px]">
-                <SortButton label={t('vocab.columnTags')} sortKey="tags" sortConfig={sortConfig} onSort={handleSort} />
-              </TableHead>
-              <TableHead className="hidden lg:table-cell w-[140px]">
+              <TableHead className="w-[140px]">
                 <SortButton label={t('vocab.columnLastUpdated')} sortKey="updatedAt" sortConfig={sortConfig} onSort={handleSort} />
               </TableHead>
               <TableHead className="w-[50px]"></TableHead>
@@ -607,7 +591,7 @@ export default function VocabularyView({ onConfigureAi }: VocabularyViewProps = 
           <TableBody>
             {filteredVocab.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={8} className="h-32 text-center text-muted-foreground">
+                <TableCell colSpan={6} className="h-32 text-center text-muted-foreground">
                   {t('vocab.noMatch')}
                 </TableCell>
               </TableRow>
@@ -616,7 +600,7 @@ export default function VocabularyView({ onConfigureAi }: VocabularyViewProps = 
                 <tr
                   key={item.id}
                   data-slot="vocab-row"
-                  className="border-b border-hairline transition-colors hover:bg-muted/30"
+                  className="h-12 border-b border-hairline transition-colors hover:bg-muted/30"
                 >
                   <TableCell className="font-medium text-base">
                     <span className="inline-flex items-center gap-1.5">
@@ -627,12 +611,14 @@ export default function VocabularyView({ onConfigureAi }: VocabularyViewProps = 
                         </Badge>
                       )}
                     </span>
+                    {item.forms && item.forms.length > 0 && (
+                      <span data-slot="vocab-forms" className="mt-0.5 block text-xs font-normal text-muted-foreground">
+                        {formatSavedForms(item.forms)}
+                      </span>
+                    )}
                   </TableCell>
                   <TableCell className="text-base">
                     {resolveTranslation(vocabulary, item)}
-                  </TableCell>
-                  <TableCell className="text-muted-foreground italic">
-                    {item.parentWord || '–'}
                   </TableCell>
                   <TableCell>
                     <StatusBadge status={item.status} />
@@ -640,18 +626,7 @@ export default function VocabularyView({ onConfigureAi }: VocabularyViewProps = 
                   <TableCell>
                     <span className="text-sm">{langNames.get(item.language) || item.language}</span>
                   </TableCell>
-                  <TableCell className="hidden md:table-cell text-muted-foreground">
-                    {item.tags.length > 0 ? (
-                      <div className="flex flex-wrap gap-1">
-                        {item.tags.map(tag => (
-                          <Badge key={tag} variant="outline" className="text-[10px] px-1.5 py-0 rounded-full border-hairline">
-                            {tag}
-                          </Badge>
-                        ))}
-                      </div>
-                    ) : '–'}
-                  </TableCell>
-                  <TableCell className="hidden lg:table-cell text-xs text-muted-foreground">
+                  <TableCell className="text-xs text-muted-foreground">
                     {format(item.updatedAt, 'MMM d, yyyy', { locale: dateFnsLocale(i18n.resolvedLanguage) })}
                   </TableCell>
                   <TableCell>
@@ -667,9 +642,9 @@ export default function VocabularyView({ onConfigureAi }: VocabularyViewProps = 
 
       {/* Mobile vocabulary list — a deliberate phone layout; same data, filters, sorting and actions */}
       {!isDesktop && (
-      <div className="flex flex-col gap-2">
+      <div className="min-w-0 overflow-hidden rounded-xl border border-border/70 bg-card">
         {filteredVocab.length === 0 ? (
-          <div className="rounded-2xl border border-hairline bg-card p-8 text-center text-sm text-muted-foreground">
+          <div className="p-8 text-center text-sm text-muted-foreground">
             {t('vocab.noMatch')}
           </div>
         ) : (
@@ -700,32 +675,45 @@ export default function VocabularyView({ onConfigureAi }: VocabularyViewProps = 
             if (item.tags.length > 0) {
               meta.push(<span key="tags">{item.tags.join(', ')}</span>);
             }
+            const formsSummary = formatSavedForms(item.forms);
+            if (formsSummary) {
+              meta.push(
+                <span key="forms" data-slot="vocab-forms" className="italic">
+                  {formsSummary}
+                </span>
+              );
+            }
             return (
-              <div key={item.id} data-slot="vocab-row" className="rounded-2xl border border-hairline bg-card p-4">
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="font-medium text-base break-words">{item.word}</span>
+              <div key={item.id} data-slot="vocab-row" className="flex min-h-16 min-w-0 items-center gap-1 border-b border-hairline px-3 py-2 last:border-b-0">
+                <button
+                  type="button"
+                  className="flex min-h-11 min-w-0 flex-1 items-start py-1 text-left"
+                  aria-label={`${item.word}, ${t('common.edit')}`}
+                  onClick={() => setEditingEntry(item)}
+                >
+                  <span className="min-w-0 flex-1">
+                    <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+                      <span className="min-w-0 text-[17px] font-medium leading-6 [overflow-wrap:anywhere]">{item.word}</span>
                       {isPhrase(item.word) && item.parentWord && (
                         <Badge variant="outline" className="rounded-full border-hairline text-[9px] px-1.5 py-0 h-4 font-normal uppercase tracking-wide text-muted-foreground">
                           {t('vocab.phraseBadge')}
                         </Badge>
                       )}
-                    </div>
-                    <p className="text-sm text-muted-foreground mt-0.5">{resolveTranslation(vocabulary, item)}</p>
-                    <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-muted-foreground mt-1">
+                    </span>
+                    <span className="mt-0.5 block min-w-0 text-sm text-muted-foreground [overflow-wrap:anywhere]">{resolveTranslation(vocabulary, item)}</span>
+                    <span className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-muted-foreground">
                       {meta.map((m, i) => (
                         <Fragment key={i}>
                           {i > 0 && <span aria-hidden>·</span>}
                           {m}
                         </Fragment>
                       ))}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-1 shrink-0">
-                    <StatusBadge status={item.status} />
-                    <RowActions item={item} onEdit={setEditingEntry} />
-                  </div>
+                    </span>
+                  </span>
+                </button>
+                <div className="flex shrink-0 items-center gap-1">
+                  <StatusBadge status={item.status} />
+                  <RowActions item={item} onEdit={setEditingEntry} />
                 </div>
               </div>
             );
@@ -740,7 +728,7 @@ export default function VocabularyView({ onConfigureAi }: VocabularyViewProps = 
           <Button
             variant="outline"
             data-slot="vocab-show-more"
-            className="gap-2"
+            className="min-h-11 gap-2"
             onClick={() => setVisibleCount(c => c + PAGE_SIZE)}
           >
             <ChevronDown className="h-4 w-4" />

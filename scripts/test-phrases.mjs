@@ -194,6 +194,51 @@ const domTokensFromHtml = (html) => {
   assert(spans[0].dataset.phrase === undefined, 'phrase of another language is not marked');
 }
 
+// --- BRK-01: Turkish folding + cross-platform ZWNJ rejoining ------------------
+
+// Turkish İ/ı + case fold through foldForLookup on both sides.
+{
+  const m = findPhraseMatches(tokenize('FARK ETMEK için'), vocab([['fark etmek', 'tr']]), 'tr');
+  assert(m.get(0)?.word === 'fark etmek', `Turkish uppercase folds equal, got ${m.get(0)?.word}`);
+  assert(JSON.stringify(phraseParts('FARK ETMEK', 'tr')) === JSON.stringify(['fark', 'etmek']), 'phraseParts folds with language');
+  assert(phraseParts('İstanbul', 'tr')[0] === 'istanbul', 'Turkish İ folds to plain i');
+  const m2 = findPhraseMatches(tokenize('fark etmek istiyorum'), vocab([['Fark Etmek', 'tr']]), 'tr');
+  assert(m2.get(0)?.word === 'Fark Etmek', 'saved-casing phrase matches lowercase text');
+}
+
+// ZWNJ: flat tokens split at U+200C (joinZwnj=false) rejoin for matching.
+{
+  const tokens = tokenize('من به نظر می‌رسد که');
+  const m = findPhraseMatches(tokens, vocab([['به نظر می‌رسد', 'fa']]), 'fa');
+  const run = Array.from(m.values())[0];
+  assert(run?.word === 'به نظر می‌رسد', `ZWNJ phrase matches split tokens, got ${run?.word}`);
+  // Covered original tokens: به(2) space(3) نظر(4) space(5) می(6) ZWNJ(7) رسد(8)
+  assert(run.start === 2 && run.end === 8, `ZWNJ run spans original tokens 2..8, got ${run.start}..${run.end}`);
+  assert(m.size === 7, `every original token of the joined run claimed, got ${m.size}`);
+}
+
+// ZWNJ in the chapter DOM: adjacent spans + intervening ZWNJ text node join,
+// and applyPhraseMarks marks every underlying span.
+{
+  const el = document.createElement('div');
+  el.innerHTML = wrapWordsInHtml('<p>به نظر می‌رسد امروز</p>');
+  const tokens = collectDomTokens(el);
+  const m = findPhraseMatches(tokens, vocab([['به نظر می‌رسد', 'fa']]), 'fa');
+  assert(Array.from(m.values())[0]?.word === 'به نظر می‌رسد', 'chapter DOM ZWNJ phrase matches');
+  const affected = applyPhraseMarks(el, vocab([['به نظر می‌رسد', 'fa']]), 'fa');
+  const spans = el.querySelectorAll('span[data-word]');
+  const marked = Array.from(spans).filter(s => s.dataset.phrase === 'به نظر می‌رسد');
+  assert(marked.length === 4, `all four underlying spans marked (به نظر می رسد), got ${marked.length}`);
+  assert(spans[4].dataset.phrase === undefined, 'word after the ZWNJ phrase is unmarked');
+  assert(affected.size === 4, `affected set = the four phrase spans, got ${affected.size}`);
+}
+
+// Spanish NFC/NFD equivalence through folding.
+{
+  const m = findPhraseMatches(tokenize('ESTACIÓN central'), vocab([['estación central', 'es']]), 'es');
+  assert(m.get(0)?.word === 'estación central', `NFC/NFD + case fold equal, got ${m.get(0)?.word}`);
+}
+
 console.log('ALL PHRASE ASSERTIONS PASSED ✅');
 console.log(JSON.stringify({
   isPhraseChecks: ['vor allem', 'look up to'],

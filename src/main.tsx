@@ -16,6 +16,13 @@ document.addEventListener('click', event => {
   if (!(target instanceof Element)) return;
   const anchor = target.closest('a[href]');
   if (!anchor) return;
+  // Download anchors are exempt: they never navigate, and their blob:/data:
+  // URLs MUST reach the browser's download handling. Without this early
+  // return the protocol check below preventDefault()ed every blob download
+  // (backup JSON, vocab CSV) before it could start — the app reported
+  // success while no file ever landed (Badbin-verified root cause,
+  // 2026-12-15, batch-browser-backup-download-verification-receipt.md).
+  if (anchor.hasAttribute('download')) return;
   const rawHref = anchor.getAttribute('href') ?? '';
   if (!rawHref || rawHref.startsWith('#')) return;
   let url: URL;

@@ -2,13 +2,15 @@ import { useEffect, useRef, useState } from 'react';
 import { Sparkles, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useApp } from '../context/AppContext';
+import { useToast } from '../App';
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from './ui/dialog';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { Label } from './ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select';
-import { AiClientError } from '../lib/ai/aiClient';
 import { getAiKey } from '../lib/ai/secureKey';
+import { useAiReadiness } from '../lib/ai/useAiReadiness';
+import { clearAiError, reportAiError } from '../lib/ai/readiness';
 import {
   CLOZE_COUNT_MAX,
   CLOZE_WORDS_MAX,
@@ -54,6 +56,7 @@ interface AiClozeDialogProps {
  *  this component, grading is local, and nothing touches AppState or SRS. */
 export default function AiClozeDialog({ open, onOpenChange, onConfigureAi }: AiClozeDialogProps) {
   const { settings, languages, vocabulary } = useApp();
+  const { addToast } = useToast();
   const { t } = useTranslation();
 
   const homeLanguage = settings.homeLanguage && languages.some(l => l.id === settings.homeLanguage)
@@ -68,35 +71,38 @@ export default function AiClozeDialog({ open, onOpenChange, onConfigureAi }: AiC
   const [phase, setPhase] = useState<'setup' | 'loading' | 'exercise' | 'complete'>('setup');
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [confirmAbandon, setConfirmAbandon] = useState(false);
-  const [keyStatus, setKeyStatus] = useState<{ provider: string; stored: boolean } | null>(null);
+  const { readiness } = useAiReadiness();
   const [online, setOnline] = useState(() => typeof navigator === 'undefined' || navigator.onLine);
   const requestRef = useRef<AbortController | null>(null);
   useEffect(() => () => { requestRef.current?.abort(); }, []);
+  // §25: generated exercises stay playable when AI is disabled or offline.
+  // Only an in-flight generation is stopped.
+  useEffect(() => {
+    if (settings.ai.enabled) return;
+    requestRef.current?.abort();
+    requestRef.current = null;
+    setPhase(prev => prev === 'loading' ? 'setup' : prev);
+  }, [settings.ai.enabled]);
 
-  const dueWords = selectClozeWords(vocabulary, language, 'due');
-  const allWords = selectClozeWords(vocabulary, language, 'all');
+  const dueWords = selectClozeWords(vocabulary, language, 'due', undefined, undefined, { settings, languages });
+  const allWords = selectClozeWords(vocabulary, language, 'all', undefined, undefined, { settings, languages });
   const eligible = source === 'due' ? dueWords : allWords;
-  const available = settings.ai.enabled
-    && settings.ai.mode === 'own-key'
-    && online
-    && keyStatus?.provider === settings.ai.provider
-    && keyStatus.stored;
+  const available = readiness.canRequest && online;
   const canGenerate = available && eligible.length > 0 && phase !== 'loading';
-  const errorText = t(ERROR_KEYS[errorCode ?? ''] ?? 'aiCloze.error.generic');
+  const effectiveError = errorCode ?? readiness.errorCode ?? null;
+  const errorText = t(ERROR_KEYS[effectiveError ?? ''] ?? 'aiCloze.error.generic');
+  const statusText = !online
+    ? t('aiCloze.statusOffline')
+    : readiness.code === 'ai-disabled'
+      ? t('aiCloze.statusDisabled')
+      : readiness.canRequest
+        ? t(readiness.verification === 'key' ? 'aiCloze.statusReady' : 'aiCloze.statusUnverified')
+        : t('aiCloze.setupTitle');
   const invalidBatch = errorCode === 'invalid-response';
   const current = exercises[index];
   const currentAnswer = answers[index];
   const correctCount = Object.values(answers).filter(answer => answer.checked && answer.correct).length;
   const answeredAny = Object.values(answers).some(answer => answer.value.trim() || answer.checked);
-
-  useEffect(() => {
-    if (!open) return;
-    let active = true;
-    void getAiKey(settings.ai.provider).then(key => {
-      if (active) setKeyStatus({ provider: settings.ai.provider, stored: !!key });
-    }).catch(() => { if (active) setKeyStatus({ provider: settings.ai.provider, stored: false }); });
-    return () => { active = false; };
-  }, [open, settings.ai.provider]);
 
   useEffect(() => {
     const updateOnline = () => setOnline(navigator.onLine);
@@ -150,9 +156,10 @@ export default function AiClozeDialog({ open, onOpenChange, onConfigureAi }: AiC
       setAnswers({});
       setIndex(0);
       setPhase('exercise');
+      clearAiError(settings.ai);
     } catch (error) {
       if (controller.signal.aborted) return;
-      setErrorCode(error instanceof AiClientError ? error.code : 'unknown');
+      setErrorCode(reportAiError(settings.ai, error) ?? 'unknown');
       setPhase('setup');
     } finally {
       if (requestRef.current === controller) requestRef.current = null;
@@ -163,7 +170,36 @@ export default function AiClozeDialog({ open, onOpenChange, onConfigureAi }: AiC
     if (!current || !currentAnswer || currentAnswer.checked) return;
     const value = currentAnswer.value;
     if (!value.trim()) return;
-    setAnswers(previous => ({ ...previous, [index]: { value, checked: true, correct: isClozeAnswerCorrect(value, current.answer) } }));
+    setAnswers(previous => ({ ...previous, [index]: { value, checked: true, correct: isClozeAnswerCorrect(value, current.answer, current.variants ?? [], language) } }));
+  };
+
+  /** Skip without grading: no answer, no score, no SRS effect. */
+  const skip = () => {
+    if (!current) return;
+    if (index + 1 >= exercises.length) { setPhase('complete'); return; }
+    setIndex(index + 1);
+  };
+
+  /** Remove a defective exercise from this session only. Nothing is sent. */
+  const reportExercise = () => {
+    if (!current) return;
+    const remaining = exercises.filter((_, exerciseIndex) => exerciseIndex !== index);
+    setAnswers(previous => {
+      const shifted: Record<number, AnswerState> = {};
+      for (const [key, value] of Object.entries(previous)) {
+        const answerIndex = Number(key);
+        if (answerIndex === index) continue;
+        shifted[answerIndex > index ? answerIndex - 1 : answerIndex] = value;
+      }
+      return shifted;
+    });
+    setExercises(remaining);
+    if (remaining.length === 0) {
+      resetSession();
+    } else {
+      setIndex(Math.min(index, remaining.length - 1));
+    }
+    addToast(t('aiCloze.reportedToast'));
   };
 
   const setAnswerValue = (value: string) => {
@@ -187,7 +223,7 @@ export default function AiClozeDialog({ open, onOpenChange, onConfigureAi }: AiC
     : <span key={partIndex}>{part}</span>);
 
   const dialogClass = cn(
-    '!left-0 !top-auto !bottom-0 !flex !h-[min(720px,calc(100dvh-1rem))] !max-h-[100dvh] !w-full !max-w-none !translate-x-0 !translate-y-0 !flex-col !gap-0 !overflow-hidden !p-0 !rounded-b-none !rounded-t-2xl border border-hairline bg-popover pb-[calc(1rem_+_var(--app-safe-bottom))] brick-shadow-lg',
+    '!left-0 !top-auto !bottom-0 !flex !h-[min(720px,calc(100dvh-1rem))] !max-h-[100dvh] !w-full !max-w-none !translate-x-0 !translate-y-0 !flex-col !gap-0 !overflow-hidden !p-0 !rounded-b-none !rounded-t-2xl border border-border bg-popover pb-[calc(1rem_+_var(--app-safe-bottom))] brick-shadow-lg',
     'sm:!left-1/2 sm:!top-1/2 sm:!bottom-auto sm:!h-auto sm:!max-h-[85dvh] sm:!w-[calc(100%-2rem)] sm:!max-w-[640px] sm:!-translate-x-1/2 sm:!-translate-y-1/2 sm:!rounded-2xl sm:!pb-0',
   );
 
@@ -203,16 +239,17 @@ export default function AiClozeDialog({ open, onOpenChange, onConfigureAi }: AiC
           <div className="min-w-0">
             <DialogTitle className="font-heading text-xl font-bold">{t(phase === 'complete' ? 'aiCloze.completeTitle' : 'aiCloze.title')}</DialogTitle>
             <DialogDescription className="mt-1 text-xs">
-              {settings.ai.provider === 'anthropic' ? 'Anthropic' : 'OpenRouter'} · {t(!online ? 'aiCloze.statusOffline' : !settings.ai.enabled ? 'aiCloze.statusDisabled' : available ? 'aiCloze.statusReady' : 'aiCloze.setupTitle')}
+              {settings.ai.provider === 'anthropic' ? 'Anthropic' : 'OpenRouter'} · {statusText}
             </DialogDescription>
           </div>
         </div>
       </header>
 
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-4 sm:px-6 sm:py-5">
-        {!available ? <div className="space-y-3 rounded-control border border-hairline bg-muted/40 p-4">
+        {!available && phase === 'setup' ? <div className="space-y-3 rounded-control border border-hairline bg-muted/40 p-4">
           <p className="text-sm font-medium">{t('aiCloze.setupTitle')}</p>
           <p className="text-sm leading-relaxed text-muted-foreground">{t('aiCloze.setupBody')}</p>
+          {effectiveError && effectiveError !== 'not-configured' && <p role="alert" className="text-sm text-destructive">{errorText}</p>}
           {onConfigureAi && <Button type="button" className="min-h-11" onClick={() => { close(); onConfigureAi(); }}>{t('aiCloze.enableAi')}</Button>}
         </div> : phase === 'setup' ? <div className="space-y-4">
           <div className="grid gap-2">
@@ -225,11 +262,11 @@ export default function AiClozeDialog({ open, onOpenChange, onConfigureAi }: AiC
           <fieldset className="space-y-2">
             <legend className="text-sm font-medium">{t('aiCloze.sourceWords')}</legend>
             <label className="flex min-h-11 items-center gap-2">
-              <input type="radio" name="cloze-source" className="size-4 accent-primary" checked={source === 'due'} disabled={dueWords.length === 0} onChange={() => setSource('due')} />
+              <input type="radio" name="cloze-source" className="size-[18px] shrink-0 accent-primary" checked={source === 'due'} disabled={dueWords.length === 0} onChange={() => setSource('due')} />
               <span>{t('aiCloze.dueWords')} ({dueWords.length})</span>
             </label>
             <label className="flex min-h-11 items-center gap-2">
-              <input type="radio" name="cloze-source" className="size-4 accent-primary" checked={source === 'all'} disabled={allWords.length === 0} onChange={() => setSource('all')} />
+              <input type="radio" name="cloze-source" className="size-[18px] shrink-0 accent-primary" checked={source === 'all'} disabled={allWords.length === 0} onChange={() => setSource('all')} />
               <span>{t('aiCloze.allSavedWords')} ({allWords.length})</span>
             </label>
           </fieldset>
@@ -249,7 +286,7 @@ export default function AiClozeDialog({ open, onOpenChange, onConfigureAi }: AiC
             </div>
           </div>
           <p className="text-xs leading-relaxed text-muted-foreground">{t('aiCloze.whatIsSent')}</p>
-          {errorCode && <p role="alert" className="text-sm text-destructive">{errorText}</p>}
+          {effectiveError && <p role="alert" className="text-sm text-destructive">{errorText}</p>}
         </div> : phase === 'loading' ? <div className="space-y-3" aria-hidden="true">
           {Array.from({ length: 3 }).map((_, skeletonIndex) => <div key={skeletonIndex} className="h-16 w-full animate-pulse rounded-control bg-muted" />)}
           <p role="status" className="pt-2 text-sm text-muted-foreground">{t('aiCloze.generating')}</p>
@@ -257,6 +294,7 @@ export default function AiClozeDialog({ open, onOpenChange, onConfigureAi }: AiC
           <p className="font-heading text-2xl font-bold">{t('aiCloze.score', { correct: correctCount, total: exercises.length })}</p>
           <p className="text-sm text-muted-foreground">{t('aiCloze.noSrsNote')}</p>
         </div> : current ? <div className="space-y-4">
+          {!available && <p role="status" className="rounded-control border border-hairline bg-muted/40 p-3 text-xs leading-relaxed text-muted-foreground">{t('aiCloze.offlinePractice')}</p>}
           <div className="space-y-1">
             <p className="text-xs font-medium text-muted-foreground">{t('aiCloze.questionProgress', { current: index + 1, total: exercises.length })}</p>
             <div role="progressbar" aria-valuemin={1} aria-valuemax={exercises.length} aria-valuenow={index + 1} className="h-1.5 w-full overflow-hidden rounded-pill bg-muted">
@@ -279,19 +317,23 @@ export default function AiClozeDialog({ open, onOpenChange, onConfigureAi }: AiC
               }}
             />
             <Button type="button" className="min-h-11 justify-self-start" onClick={check} disabled={!currentAnswer?.value?.trim() || currentAnswer?.checked}>{t('aiCloze.check')}</Button>
+            <div className="flex flex-wrap gap-2">
+              <Button type="button" variant="ghost" size="sm" className="min-h-11" onClick={skip} disabled={currentAnswer?.checked}>{t('aiCloze.skip')}</Button>
+              <Button type="button" variant="ghost" size="sm" className="min-h-11 text-muted-foreground" onClick={reportExercise}>{t('aiCloze.report')}</Button>
+            </div>
           </div>
           {currentAnswer?.checked && <div role="status" aria-live="polite" className="space-y-1 rounded-control border border-hairline bg-muted/40 p-3 text-sm">
-            {currentAnswer.correct ? <p className="font-medium text-primary">{t('aiCloze.correct')}</p>
+            {currentAnswer.correct ? <p className="font-medium text-primary-text">{t('aiCloze.correct')}</p>
               : <>
-                  <p className="font-medium">{t(isNearMiss(currentAnswer.value, current.answer) ? 'aiCloze.nearMiss' : 'aiCloze.incorrect', { answer: current.answer })}</p>
-                  {isNearMiss(currentAnswer.value, current.answer) && <p className="text-xs text-muted-foreground">{t('aiCloze.answerClose')}</p>}
+                  <p className="font-medium">{t(isNearMiss(currentAnswer.value, current.answer, language) ? 'aiCloze.nearMiss' : 'aiCloze.incorrect', { answer: current.answer })}</p>
+                  {isNearMiss(currentAnswer.value, current.answer, language) && <p className="text-xs text-muted-foreground">{t('aiCloze.answerClose')}</p>}
                 </>}
           </div>}
         </div> : null}
       </div>
 
       <footer className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-hairline bg-muted/20 p-3 pb-[calc(.75rem_+_var(--app-safe-bottom))] sm:p-4 sm:pb-4">
-        {!available ? <Button type="button" className="min-h-11" onClick={close}>{t('aiCloze.close')}</Button>
+        {!available && phase === 'setup' ? <Button type="button" className="min-h-11" onClick={close}>{t('aiCloze.close')}</Button>
           : confirmAbandon ? <>
               <Button type="button" variant="outline" className="min-h-11" onClick={() => setConfirmAbandon(false)}>{t('aiCloze.stay')}</Button>
               <Button type="button" variant="destructive" className="min-h-11" onClick={close}>{t('aiCloze.abandon')}</Button>

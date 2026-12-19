@@ -3,7 +3,9 @@ import type { AiMessage, AiOptions } from './aiClient.ts';
 import { requestGrammarReply } from './grammar.ts';
 import type { GrammarFeedback } from './grammar.ts';
 
-/** Roleplay caps from the spec (§11): 10 turns of context, 512 output tokens. */
+/** Roleplay caps (§24): 10 LEARNER turns (each gets one character reply),
+    so a session gives the learner ten opportunities to respond; 512 output
+    tokens per reply. */
 export const ROLEPLAY_MAX_TURNS = 10;
 export const ROLEPLAY_MAX_TOKENS = 512;
 
@@ -64,8 +66,9 @@ export interface RoleplayReply {
   correction?: GrammarFeedback;
 }
 
-/** Scenario system prompt + the last 10 turns (character → assistant,
- *  learner → user). The tutor history is never part of this message list. */
+/** Scenario system prompt + the last 10 learner exchanges (character →
+ *  assistant, learner → user). The tutor history is never part of this
+ *  message list. An empty session asks the character to open the scene. */
 export function buildRoleplayMessages(session: RoleplaySession, scenario: ResolvedScenario): AiMessage[] {
   const system = [
     'You are running a short language roleplay for a learner.',
@@ -74,11 +77,23 @@ export function buildRoleplayMessages(session: RoleplaySession, scenario: Resolv
     `Objective: ${scenario.objective}.`,
     `Speak only ${session.language}${session.level ? ` at ${session.level} level` : ''}.`,
     'Write one short in-character message. No stage directions, no narration, no translation, and never correct or grade the learner.',
+    ...(session.turns.length === 0
+      ? ['Open the scene yourself with a short in-character first message that invites the learner to respond.']
+      : []),
   ].join(' ');
   const history = session.turns
-    .slice(-ROLEPLAY_MAX_TURNS)
+    .slice(-(ROLEPLAY_MAX_TURNS * 2))
     .map(turn => ({ role: turn.role === 'character' ? 'assistant' as const : 'user' as const, content: turn.text }));
-  return [{ role: 'system', content: system }, ...history];
+  // Anthropic requires a non-empty messages array starting with `user`
+  // (AI-05): on turn 0, and whenever the character opened first, seed the
+  // opening user turn right after system. Learner-first sessions (the
+  // common flow) are unchanged.
+  const needsOpeningUser = history.length === 0 || history[0].role === 'assistant';
+  return [
+    { role: 'system', content: system },
+    ...(needsOpeningUser ? [{ role: 'user' as const, content: 'Please open the scene in character.' }] : []),
+    ...history,
+  ];
 }
 
 /** Exactly one provider request per learner message. With corrections on it is
@@ -120,6 +135,11 @@ export function roleplayTurnCount(session: RoleplaySession | null): number {
   return session ? session.turns.length : 0;
 }
 
+/** Learner turns only (§24): character replies never consume the cap. */
+export function learnerTurnCount(session: RoleplaySession | null): number {
+  return session ? session.turns.filter(turn => turn.role === 'learner').length : 0;
+}
+
 export function roleplayAtCap(session: RoleplaySession | null): boolean {
-  return roleplayTurnCount(session) >= ROLEPLAY_MAX_TURNS;
+  return learnerTurnCount(session) >= ROLEPLAY_MAX_TURNS;
 }

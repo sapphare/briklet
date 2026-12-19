@@ -26,6 +26,11 @@
 
         </activity>
 
+        <!-- Backup share-sheet result: explicit-component only, never exported. -->
+        <receiver
+            android:name=".BackupShareResultReceiver"
+            android:exported="false" />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

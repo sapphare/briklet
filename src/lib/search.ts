@@ -90,15 +90,33 @@ export function findMatches(query: string, spans: SearchSpan[]): SearchMatch[] {
 }
 
 /**
- * Tokenize plain text into search spans — one token per `[\p{L}\p{M}]+` run,
- * in document order. This matches exactly how the readers' wrapped DOM
- * tokenizes (word spans never contain whitespace, so a span is one token),
- * which is what lets cross-chapter search compute ranges against un-mounted
- * chapters and have them align with the DOM once that chapter mounts.
+ * Regex source for ONE word token: a `[\p{L}\p{M}]+` run. With `joinZwnj`
+ * (Android Persian/Arabic only), letter runs joined by an internal U+200C
+ * ZERO WIDTH NON-JOINER count as the single word they are when read
+ * (می‌روم, کتاب‌های, می‌خوانم) instead of splitting at the ZWNJ. A leading,
+ * trailing or doubled ZWNJ never joins. The stored text is untouched — the
+ * ZWNJ stays inside the token — and this is the single definition the flat
+ * reader, the book word-wrapper and the search index share, so their token
+ * counts/offsets cannot drift apart. Default (every other platform) is the
+ * plain run, exactly as before.
  */
-export function spansFromText(text: string): SearchSpan[] {
+export const wordTokenPattern = (joinZwnj = false): string =>
+  joinZwnj
+    ? String.raw`[\p{L}\p{M}]+(?:\u200C[\p{L}\p{M}]+)*`
+    : String.raw`[\p{L}\p{M}]+`;
+
+/**
+ * Tokenize plain text into search spans — one token per word run (see
+ * `wordTokenPattern`), in document order. This matches exactly how the
+ * readers' wrapped DOM tokenizes (word spans never contain whitespace, so a
+ * span is one token), which is what lets cross-chapter search compute ranges
+ * against un-mounted chapters and have them align with the DOM once that
+ * chapter mounts. Pass `joinZwnj` exactly when the mounted DOM was wrapped
+ * with it (Android RTL books), or the indices would misalign.
+ */
+export function spansFromText(text: string, joinZwnj = false): SearchSpan[] {
   const spans: SearchSpan[] = [];
-  const re = /[\p{L}\p{M}]+/gu;
+  const re = new RegExp(wordTokenPattern(joinZwnj), 'gu');
   let m: RegExpExecArray | null;
   let i = 0;
   while ((m = re.exec(text))) spans.push({ text: m[0], index: i++ });

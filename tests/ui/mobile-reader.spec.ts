@@ -63,31 +63,29 @@ async function doubleTapWord(page: Page, text: string) {
   });
 }
 
-async function longPressWord(page: Page, word: Locator) {
+/**
+ * Batch A (D1) hold model: press-and-hold opens the ring while the pointer
+ * stays DOWN; grading is the drag-onto-chip release, and a plain release
+ * closes the ring leaving the word selected. Returns the word centre so
+ * tests can release neutrally over the word.
+ */
+async function holdWord(page: Page, word: Locator) {
   await expect(word).toBeVisible();
   const rect = await word.boundingBox();
   expect(rect).not.toBeNull();
-  const point = {
-    clientX: rect!.x + rect!.width / 2,
-    clientY: rect!.y + rect!.height / 2,
-  };
-  await word.dispatchEvent('pointerdown', {
-    ...point,
-    pointerId: 1,
-    pointerType: 'touch',
-    isPrimary: true,
-    button: 0,
-    buttons: 1,
-  });
-  await page.waitForTimeout(500);
-  await word.dispatchEvent('pointerup', {
-    ...point,
-    pointerId: 1,
-    pointerType: 'touch',
-    isPrimary: true,
-    button: 0,
-    buttons: 0,
-  });
+  const point = { x: rect!.x + rect!.width / 2, y: rect!.y + rect!.height / 2 };
+  await page.mouse.move(point.x, point.y);
+  await page.mouse.down();
+  await page.waitForTimeout(550);
+  return point;
+}
+
+async function releaseOntoChip(page: Page, chip: Locator) {
+  const box = await chip.boundingBox();
+  expect(box).not.toBeNull();
+  await page.mouse.move(box!.x + box!.width / 2, box!.y + box!.height / 2, { steps: 8 });
+  await page.waitForTimeout(80);
+  await page.mouse.up();
 }
 
 const ARC_LABELS = ['Familiar', 'Learning', 'Solid', 'Known', 'Ignore'];
@@ -169,11 +167,21 @@ async function clickNav(page: Page, name: RegExp) {
   await page.locator('nav.app-bottom-bar').getByRole('button', { name }).click();
 }
 
+/** Reveal the overlay chrome (Escape toggles it on web since stage 2). */
+async function revealChrome(page: Page) {
+  const top = page.locator('[data-slot="reader-chrome-top"]');
+  if (!(await top.isVisible())) await page.keyboard.press('Escape');
+  await expect(top).toBeVisible();
+}
+
 async function openReader(page: Page, title = 'Phone Reader Test') {
   await clickNav(page, /^Library/);
-  const card = page.locator('[data-slot="card"]').filter({ hasText: title });
-  await card.getByRole('button', { name: /Start Reading|Continue/ }).click();
-  await expect(page.getByRole('heading', { name: title })).toBeVisible();
+  const card = page.locator('[data-slot="library-card-grid"], [data-slot="library-card-list"]').filter({ hasText: title });
+  // Unified library: whole-card stretched button opens the book (no CTA row).
+  await card.getByRole('button', { name: `Open book: ${title}` }).click();
+  // Immersive web reader: the title lives in the hidden chrome; word spans
+  // are the reader-opened proof (flat data-start, chaptered data-word).
+  await expect(page.locator('span[data-start], span[data-word]').first()).toBeVisible();
 }
 
 test.beforeEach(async ({ page }) => {
@@ -195,6 +203,7 @@ test('touch double-tap uses the default and configurable actions', async ({ page
   })).toBe('ignore');
   await expect(page.getByRole('dialog')).toHaveCount(0);
 
+  await revealChrome(page);
   await page.getByRole('button', { name: 'Back to library' }).click();
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
   await page.locator('[data-slot="select-trigger"]').filter({ hasText: 'Mark Ignored' }).click();
@@ -213,38 +222,53 @@ test('flat reader long-press uses the shared status arc', async ({ page }) => {
   await openReader(page);
 
   const word = page.locator('span[data-start]', { hasText: 'Alpha' }).first();
-  await longPressWord(page, word);
+  // Batch A (D1): hold to open the ring, drag-release onto the chip grades.
+  await holdWord(page, word);
   let menu = await expectStatusArcInsideViewport(page);
-  await menu.getByRole('menuitemradio', { name: 'Familiar' }).click();
+  await releaseOntoChip(page, menu.getByRole('menuitemradio', { name: 'Familiar' }));
   await expect(menu).toBeHidden();
   await expect.poll(async () => page.evaluate(() => {
     const saved = JSON.parse(localStorage.getItem('briklet_app_state') ?? '{}');
     return saved.vocabulary?.alpha_en?.status;
   })).toBe('learning-1');
 
-  await longPressWord(page, word);
+  // Second hold: the active status is checked and read out beside the ring.
+  const centre = await holdWord(page, word);
   menu = await expectStatusArcInsideViewport(page);
   const familiar = menu.getByRole('menuitemradio', { name: 'Familiar' });
   await expect(familiar).toHaveAttribute('aria-checked', 'true');
-  // The chips are compact dots; the active status is read out beside the ring.
-  await expect(menu.locator('[data-slot="status-arc-label"]')).toHaveText('Familiar');
-  // Hover renames the readout — a fine-pointer-only affordance; touch profiles
-  // keep the dot-only ring.
+  // The readout names the current/hovered chip on fine pointers; touch
+  // profiles keep the dot-only ring (no readout assertion there).
   if (test.info().project.name === 'desktop-chromium') {
-    await menu.getByRole('menuitemradio', { name: 'Known' }).hover();
+    await expect(menu.locator('[data-slot="status-arc-label"]')).toHaveText('Familiar');
+    const knownBox = await menu.getByRole('menuitemradio', { name: 'Known' }).boundingBox();
+    await page.mouse.move(knownBox!.x + knownBox!.width / 2, knownBox!.y + knownBox!.height / 2);
     await expect(menu.locator('[data-slot="status-arc-label"]')).toHaveText('Known');
   }
 
-  // Escape dismisses only the arc — the reader stays open (a later Escape
-  // returns to the Library).
-  await page.keyboard.press('Escape');
+  // Release without a chip (D1): the ring closes and the pressed word stays
+  // as the unified selection; nothing is re-graded.
+  await page.mouse.move(centre.x, centre.y);
+  await page.mouse.up();
   await expect(menu).toBeHidden();
+  const bar = page.locator('[data-slot="word-selection-bar"]');
+  await expect(bar).toBeVisible();
+  await expect.poll(async () => page.evaluate(() => {
+    const saved = JSON.parse(localStorage.getItem('briklet_app_state') ?? '{}');
+    return saved.vocabulary?.alpha_en?.status;
+  })).toBe('learning-1');
+
+  // Escape clears the selection only — the reader stays open.
+  await page.keyboard.press('Escape');
+  await expect(bar).toBeHidden();
+  await revealChrome(page);
   await expect(page.getByRole('heading', { name: 'Phone Reader Test' })).toBeVisible();
 
   // Tapping outside dismisses without changing the existing status.
-  await longPressWord(page, word);
+  await holdWord(page, word);
   menu = await expectStatusArcInsideViewport(page);
   await page.getByRole('button', { name: 'Close status choices' }).click({ position: { x: 2, y: 2 } });
+  await page.mouse.up();
   await expect(menu).toBeHidden();
   await expect(page.getByRole('dialog')).toHaveCount(0);
   await expect.poll(async () => page.evaluate(() => {
@@ -286,9 +310,9 @@ test('chapter reader long-press uses the same status arc', async ({ page }) => {
   await expect(page.getByRole('heading', { name: 'Edge Chapter' })).toBeVisible();
 
   const word = page.locator('span[data-word]', { hasText: 'Alpha' }).first();
-  await longPressWord(page, word);
+  await holdWord(page, word);
   const menu = await expectStatusArcInsideViewport(page);
-  await menu.getByRole('menuitemradio', { name: 'Known' }).click();
+  await releaseOntoChip(page, menu.getByRole('menuitemradio', { name: 'Known' }));
   await expect(menu).toBeHidden();
   await expect.poll(async () => page.evaluate(() => {
     const saved = JSON.parse(localStorage.getItem('briklet_app_state') ?? '{}');
@@ -321,6 +345,7 @@ test('phone pages and reader fit without horizontal document overflow', async ({
 
   await openReader(page);
   await expect(page.locator('main > header')).toHaveCount(0);
+  await revealChrome(page);
   await expect(page.getByRole('button', { name: 'Back to library' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Display settings' })).toBeVisible();
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth))
@@ -412,17 +437,67 @@ test('mobile navigation is a floating flat brick dock', async ({ page, viewport 
     };
   });
 
-  expect(navStyle.left).toBeGreaterThanOrEqual(8);
-  expect(navStyle.rightGap).toBeGreaterThanOrEqual(8);
+  // Redesigned dock (DESIGN §8.3): 20px sheet radius, 56px items, active
+  // state is a 2px top indicator only — no raised pill, no translate.
+  // narrow-phone-chromium is 320px wide, where the ≤339px trim intentionally
+  // sets 4px side insets for RU label fit (src/index.css).
+  const minSideInset = viewport && viewport.width <= 339 ? 4 : 8;
+  expect(navStyle.left).toBeGreaterThanOrEqual(minSideInset);
+  expect(navStyle.rightGap).toBeGreaterThanOrEqual(minSideInset);
   expect(navStyle.bottomGap).toBeGreaterThanOrEqual(8);
-  expect(navStyle.radius).toBeGreaterThanOrEqual(28);
+  expect(navStyle.radius).toBeGreaterThanOrEqual(18);
+  expect(navStyle.radius).toBeLessThanOrEqual(24);
   // Flat brick chrome: a solid surface with warm elevation, no glass.
   expect(navStyle.backdropFilter).toBe('none');
   expect(navStyle.backgroundImage).toBe('none');
   expect(navStyle.boxShadow).not.toBe('none');
-  expect(activeStyle.height).toBeGreaterThanOrEqual(58);
-  expect(activeStyle.radius).toBeGreaterThanOrEqual(22);
-  expect(activeStyle.translate).not.toBe('none');
+  expect(activeStyle.height).toBeGreaterThanOrEqual(56);
+  expect(activeStyle.translate).toBe('none');
+
+  // No raised active tab: the active item sits on the same baseline as its
+  // neighbours, and carries the 2px top indicator instead of a pill fill.
+  const alignment = await navigation.evaluate((nav) => {
+    const buttons = Array.from(nav.querySelectorAll('button'));
+    const active = buttons.find((b) => b.getAttribute('aria-current') === 'page');
+    const inactive = buttons.find((b) => b !== active);
+    if (!active || !inactive) return null;
+    const a = active.getBoundingClientRect();
+    const i = inactive.getBoundingClientRect();
+    const indicator = [active, ...Array.from(active.querySelectorAll('*'))].some((el) => {
+      const r = el.getBoundingClientRect();
+      return Math.abs(r.height - 2) <= 0.6 && Math.abs(r.top - a.top) <= 1.5 && r.width >= 16;
+    });
+    return { topDelta: Math.abs(a.top - i.top), indicator };
+  });
+  expect(alignment).not.toBeNull();
+  expect(alignment!.topDelta).toBeLessThanOrEqual(1);
+  expect(alignment!.indicator, 'active dock item has no 2px top indicator').toBe(true);
+});
+
+test('F6: 320px RU dock labels fit their buttons', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 780 });
+  // The ≤359px RU reclaim is scoped to the native-Android dock attribute.
+  await page.addInitScript(() => { (window as unknown as { androidBridge: object }).androidBridge = {}; });
+  await page.addInitScript(() => {
+    const raw = localStorage.getItem('briklet_app_state');
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    parsed.settings = { ...(parsed.settings ?? {}), uiLocale: 'ru' };
+    localStorage.setItem('briklet_app_state', JSON.stringify(parsed));
+  });
+  await page.goto('/');
+  await expect(page.locator('nav.app-bottom-bar')).toBeVisible();
+  const rows = await page.locator('nav.app-bottom-bar button').evaluateAll((buttons) =>
+    buttons.map((el) => ({
+      label: (el.getAttribute('aria-label') || el.textContent || '').trim().slice(0, 32),
+      scrollWidth: el.scrollWidth,
+      clientWidth: el.clientWidth,
+    })),
+  );
+  expect(rows.length).toBe(5);
+  for (const row of rows) {
+    expect(row.scrollWidth, `${row.label} overflows its dock button`).toBeLessThanOrEqual(row.clientWidth + 1);
+  }
 });
 
 test('mobile Select popup is viewport-safe and not pill-shaped', async ({ page, viewport }) => {
@@ -431,6 +506,15 @@ test('mobile Select popup is viewport-safe and not pill-shaped', async ({ page, 
   await clickNav(page, /^Library/);
 
   const trigger = page.locator('[data-slot="select-trigger"]').filter({ hasText: 'All languages' });
+  // Below md the Library filters collapse behind the Filters toggle
+  // (#library-filters, hidden until opened) — use the real phone flow:
+  // open the disclosure first, then the trigger is visible.
+  if (!(await trigger.isVisible())) {
+    const toggle = page.locator('[aria-controls="library-filters"]');
+    if (await toggle.getAttribute('aria-expanded').then(v => v !== 'true').catch(() => false)) {
+      await toggle.click({ timeout: 5_000 }).catch(() => undefined);
+    }
+  }
   await trigger.click();
   const popup = page.locator('[data-slot="select-content"]');
   const firstItem = popup.locator('[data-slot="select-item"]').first();
@@ -518,9 +602,36 @@ test('three-dot dropdown menus are rectangular and size to their content', async
   expect(popupBox!.x + popupBox!.width).toBeLessThanOrEqual(viewport!.width - 7);
 });
 
-test('Home guide teaches the right controls per input device', async ({ page, viewport }) => {
+test('first-run empty Home shows the collapsed guide only', async ({ page }) => {
+  // Strip every text so Home renders its first-run empty state.
+  await page.addInitScript(() => {
+    const raw = localStorage.getItem('briklet_app_state');
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    parsed.texts = [];
+    parsed.readingProgress = {};
+    localStorage.setItem('briklet_app_state', JSON.stringify(parsed));
+  });
   await page.goto('/');
-  await page.getByRole('button', { name: /How to use Briklet/ }).click();
+  const guideToggle = page.getByRole('button', { name: /How to use Briklet/ });
+  await expect(guideToggle).toBeVisible();
+  await expect(guideToggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.locator('.touch-only-hint')).toBeHidden();
+  await expect(page.locator('.desktop-only-hint')).toBeHidden();
+});
+
+test('Settings > About guide teaches the right controls per input device', async ({ page, viewport }) => {
+  await page.goto('/');
+  // With texts present, Home itself carries no guide (it lives in About).
+  await expect(page.getByRole('button', { name: /How to use Briklet/ })).toHaveCount(0);
+  if (viewport && viewport.width < 768) {
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  } else {
+    await clickNav(page, /^Settings/);
+  }
+  const guideToggle = page.getByRole('button', { name: /How to use Briklet/ });
+  await guideToggle.scrollIntoViewIfNeeded();
+  await guideToggle.click();
 
   const touchHints = page.locator('.touch-only-hint');
   const desktopHints = page.locator('.desktop-only-hint');

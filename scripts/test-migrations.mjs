@@ -141,7 +141,7 @@ const fromV7 = migrateState(validState({
   schemaVersion: 7,
   settings: { ...validState({}).settings, homeLanguage: 'de' },
 }));
-assert(fromV7.schemaVersion === 8, 'v7 state stamped to v8');
+assert(fromV7.schemaVersion === CURRENT_SCHEMA_VERSION, 'v7 state stamped to the current version (v8 step ran en route to v9)');
 assert(fromV7.settings.ai.translationTarget === 'de', 'v8 defaults the translation target to the home language');
 assert(fromV7.settings.homeLanguage === 'de', 'v8 keeps the home language');
 assert(fromV7.settings.ai.enabled === false && fromV7.settings.ai.provider === 'openrouter', 'v8 keeps AI defaults off');
@@ -173,6 +173,32 @@ const repairedTarget = migrateState(validState({
 }));
 assert(repairedTarget.settings.ai.translationTarget === 'it', 'current-version state regains a translation target from homeLanguage');
 
+// --- v9: library layout memory ----------------------------------------------
+
+const fromV8 = migrateState(validState({ schemaVersion: 8 }));
+assert(fromV8.schemaVersion === CURRENT_SCHEMA_VERSION, 'v8 state stamped to v9');
+assert(fromV8.settings.libraryLayout === 'grid', 'v9 defaults the library layout to the bookshelf grid');
+
+const listLayout = migrateState(validState({
+  schemaVersion: 8,
+  settings: { ...validState({}).settings, libraryLayout: 'list' },
+}));
+assert(listLayout.settings.libraryLayout === 'list', 'v9 preserves an existing list choice');
+
+const corruptLayout = migrateState(validState({
+  schemaVersion: 8,
+  settings: { ...validState({}).settings, libraryLayout: 'bookshelf' },
+}));
+assert(corruptLayout.settings.libraryLayout === 'grid', 'v9 coerces an unrecognized layout to grid');
+
+// A current-version blob that lost the field (hand-edited backup, partial
+// restore) is repaired on load instead of rendering an unknown layout.
+const repairedLayout = migrateState(validState({
+  schemaVersion: CURRENT_SCHEMA_VERSION,
+  settings: { ...validState({}).settings, libraryLayout: undefined },
+}));
+assert(repairedLayout.settings.libraryLayout === 'grid', 'current-version state regains the grid library layout');
+
 // --- v8 AI default also applies to backup import / hydration (fix 1) --------
 
 assert(normalizeAiSettings({ enabled: true, mode: 'own-key', provider: 'openrouter', openRouterModel: 'm', anthropicModel: 'a' }, 'de').translationTarget === 'de', 'import rule derives the target from homeLanguage');
@@ -183,11 +209,88 @@ const appContextSource = readFileSync(new URL('../src/context/AppContext.tsx', i
 assert(appContextSource.includes('normalizeAiSettings(raw.settings.ai'), 'backup import / hydration goes through the shared AI rule');
 
 // --- future version (newer build) left untouched ----------------------------
+// Intentional update (ARCH §5.6): CURRENT is now 11, so the future fixture is 12.
 
-const future = migrateState(validState({ schemaVersion: 11 }));
+const future = migrateState(validState({ schemaVersion: 12 }));
 assert(future !== null, 'future-version state accepted');
-assert(future.schemaVersion === 11, 'future version NOT stamped down');
+assert(future.schemaVersion === 12, 'future version NOT stamped down');
 assert(future.texts[0].id === 't1', 'future-version data preserved untouched');
+assert(CURRENT_SCHEMA_VERSION === 11, 'current schema is v11 (BRK-04)');
+
+// --- v11: review policies + parentId derivation (BRK-04) ---------------------
+
+{
+  const hidden = migrateState(validState({
+    schemaVersion: 10,
+    settings: { ...validState({}).settings, hideParentWords: true },
+  }));
+  assert(hidden.schemaVersion === 11, 'v10 state stamped to v11');
+  assert(hidden.settings.hideParentWords === undefined, 'v11 strips legacy hideParentWords');
+  assert(hidden.settings.reviewPolicyByLanguage.en === 'forms-only', 'hideParentWords:true → forms-only for configured/vocab languages');
+  assert(hidden.preferences.reviewDueOnly === true, 'v11 defaults reviewDueOnly true');
+  assert(hidden.preferences.reviewSessionLimit === 20, 'v11 defaults reviewSessionLimit 20');
+}
+{
+  const shown = migrateState(validState({
+    schemaVersion: 10,
+    settings: { ...validState({}).settings, hideParentWords: false },
+  }));
+  assert(shown.settings.reviewPolicyByLanguage.en === 'both', 'hideParentWords:false → both');
+}
+{
+  // A valid existing v11 policy wins over the legacy mapping; vocabulary-only
+  // languages (de here, not configured) are filled from the legacy flag too.
+  const preserved = migrateState(validState({
+    schemaVersion: 10,
+    languages: [{ id: 'en', name: 'English' }],
+    vocabulary: {
+      a_en: { id: 'w1', word: 'a', translation: 'b', tags: [], status: 'new', language: 'en', createdAt: 1, updatedAt: 1 },
+      b_de: { id: 'w2', word: 'b', translation: 'c', tags: [], status: 'known', language: 'de', createdAt: 1, updatedAt: 1 },
+    },
+    settings: {
+      ...validState({}).settings,
+      hideParentWords: true,
+      reviewPolicyByLanguage: { de: 'parents-only', en: 'bogus-policy' },
+    },
+  }));
+  assert(preserved.settings.reviewPolicyByLanguage.de === 'parents-only', 'valid existing policy preserved');
+  assert(preserved.settings.reviewPolicyByLanguage.en === 'forms-only', 'invalid existing policy remapped from legacy flag');
+}
+{
+  // parentId derivation for a legacy parentWord link; nothing else changes.
+  const migrated = migrateState(validState({
+    schemaVersion: 10,
+    vocabulary: {
+      'erklären_de': { id: 'id-parent', word: 'erklären', translation: 'to explain', tags: [], status: 'learning-1', language: 'de', repetitions: 2, interval: 6, easeFactor: 2.6, dueAt: 999, createdAt: 1, updatedAt: 1 },
+      'erklärt_de': { id: 'id-child', word: 'erklärt', translation: '', tags: [], status: 'known', parentWord: 'erklären', language: 'de', repetitions: 1, dueAt: 555, createdAt: 1, updatedAt: 1 },
+    },
+    languages: [{ id: 'de', name: 'German' }],
+  }));
+  const child = migrated.vocabulary['erklärt_de'];
+  assert(child.parentId === 'id-parent', 'v11 derives parentId from legacy parentWord');
+  assert(child.parentWord === 'erklären', 'parentWord mirrors the parent word');
+  assert(child.status === 'known' && child.dueAt === 555, 'child status/SRS untouched by derivation');
+  assert(migrated.vocabulary['erklären_de'].dueAt === 999, 'parent SRS untouched by derivation');
+}
+{
+  // Legacy 2-cycle breaks deterministically in sorted-key order without
+  // deleting entries or changing statuses/SRS.
+  const migrated = migrateState(validState({
+    schemaVersion: 10,
+    vocabulary: {
+      a_de: { id: 'id-a', word: 'a', translation: 'A', tags: [], status: 'learning-1', parentWord: 'b', language: 'de', repetitions: 3, dueAt: 111, createdAt: 1, updatedAt: 1 },
+      b_de: { id: 'id-b', word: 'b', translation: 'B', tags: [], status: 'known', parentWord: 'a', language: 'de', repetitions: 1, dueAt: 222, createdAt: 1, updatedAt: 1 },
+    },
+    languages: [{ id: 'de', name: 'German' }],
+  }));
+  assert(Object.keys(migrated.vocabulary).length === 2, 'cycle migration deletes nothing');
+  // Sorted order: a_de is processed first and keeps its edge to b_de;
+  // b_de's edge back to a_de would close the loop and is left unlinked.
+  assert(migrated.vocabulary.a_de.parentId === 'id-b', 'first sorted cycle edge accepted deterministically');
+  assert(!migrated.vocabulary.b_de.parentId, 'cycle-closing edge broken (no parentId)');
+  assert(migrated.vocabulary.b_de.parentWord === 'a', 'broken cycle keeps parentWord as a plain label');
+  assert(migrated.vocabulary.a_de.repetitions === 3 && migrated.vocabulary.b_de.dueAt === 222, 'cycle break changes no SRS');
+}
 
 // --- sequential runner with a fake table ------------------------------------
 

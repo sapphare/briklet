@@ -17,10 +17,17 @@ type ChoiceStatus = Exclude<LearningStatus, 'new'>;
 
 interface WordStatusArcProps {
   anchor: StatusArcAnchor | null;
+  /** Optional sibling line-box rects when a word wraps or hyphenates across lines. */
+  highlightRects?: StatusArcAnchor[];
+  /** Real press coordinates so touch drag distance starts at the user's finger. */
+  pressPoint?: { x: number; y: number };
   word: string;
   currentStatus?: LearningStatus;
   onSelect: (status: ChoiceStatus) => void;
-  onClose: () => void;
+  /** BRK-01 (RECONCILED D1): 'release' = the opening press ended without
+      choosing a chip (reader keeps the selection seed); 'dismiss' = backdrop
+      tap / Escape (reader clears the seed). Callers may ignore the reason. */
+  onClose: (reason?: 'release' | 'dismiss') => void;
 }
 
 // A compact ring around the word: five equal 72° steps, so the choices surround
@@ -53,35 +60,38 @@ function getLayout(anchor: StatusArcAnchor): Layout {
   const vh = window.innerHeight;
   const cx = (anchor.left + anchor.right) / 2;
   const cy = (anchor.top + anchor.bottom) / 2;
+  // Clamp each chip individually into the viewport instead of translating the
+  // whole ring: a word near an edge used to shift every chip by up to ~80px,
+  // so dragging straight down from the word no longer aimed at the bottom
+  // chip (and a chip could end up right under the held finger). Per-chip
+  // clamping keeps the origin on the word and each chip as close to its
+  // intuitive drag direction as the viewport allows.
+  const clampX = (x: number) => Math.max(MARGIN + HIT / 2, Math.min(x, vw - MARGIN - HIT / 2));
+  const clampY = (y: number) => Math.max(MARGIN + HIT / 2, Math.min(y, vh - MARGIN - HIT / 2));
   const points = CHOICES.map(({ angle }) => {
     const rad = (angle * Math.PI) / 180;
-    return { x: cx + RADIUS * Math.sin(rad), y: cy - RADIUS * Math.cos(rad) };
+    return {
+      x: clampX(cx + RADIUS * Math.sin(rad)),
+      y: clampY(cy - RADIUS * Math.cos(rad)),
+    };
   });
 
-  // Translate the whole ring (shape intact) so every touch target keeps an 8px
-  // viewport gap.
-  let dx = 0;
-  const minX = Math.min(...points.map((p) => p.x)) - HIT / 2;
-  const maxX = Math.max(...points.map((p) => p.x)) + HIT / 2;
-  if (minX + dx < MARGIN) dx = MARGIN - minX;
-  if (maxX + dx > vw - MARGIN) dx = vw - MARGIN - maxX;
-  if (minX + dx < MARGIN) dx = MARGIN - minX;
-  let dy = 0;
-  const minY = Math.min(...points.map((p) => p.y)) - HIT / 2;
-  const maxY = Math.max(...points.map((p) => p.y)) + HIT / 2;
-  if (minY + dy < MARGIN) dy = MARGIN - minY;
-  if (maxY + dy > vh - MARGIN) dy = vh - MARGIN - maxY;
-  if (minY + dy < MARGIN) dy = MARGIN - minY;
+  return { points, originX: cx, originY: cy };
+}
 
-  return {
-    points: points.map((p) => ({ x: p.x + dx, y: p.y + dy })),
-    originX: cx + dx,
-    originY: cy + dy,
-  };
+function sameRect(a: StatusArcAnchor, b: StatusArcAnchor): boolean {
+  return (
+    Math.abs(a.left - b.left) < 1 &&
+    Math.abs(a.top - b.top) < 1 &&
+    Math.abs(a.right - b.right) < 1 &&
+    Math.abs(a.bottom - b.bottom) < 1
+  );
 }
 
 export default function WordStatusArc({
   anchor,
+  highlightRects,
+  pressPoint,
   word,
   currentStatus,
   onSelect,
@@ -95,8 +105,17 @@ export default function WordStatusArc({
   // release must do nothing. A backdrop pointerdown can only come from a fresh
   // gesture — the opening press happened on the word before the ring existed.
   const backdropArmedRef = useRef(false);
+  // Chips mirror the backdrop guard: the opening press started on the word
+  // before any chip existed, so it never arms a chip. Its synthesized click
+  // (fired at the release point, which an edge-clamped chip can cover) must
+  // not grade; only a fresh pointerdown on the chip, or a keyboard click
+  // outside the swallow window below, grades.
+  const chipArmedRef = useRef(false);
+  const swallowChipClickUntilRef = useRef(0);
   const layoutRef = useRef<Layout | null>(null);
-  const pointerRef = useRef<{ x: number; y: number; moved: boolean } | null>(null);
+  const pointerRef = useRef<{ x: number; y: number; moved: boolean; handledTouch: boolean } | null>(null);
+  const pressPointRef = useRef(pressPoint);
+  pressPointRef.current = pressPoint;
   // The readers pass inline arrow callbacks; holding them in a ref keeps the
   // gesture effect below tied to the ring opening/closing only.
   const callbacksRef = useRef({ onSelect, onClose });
@@ -112,7 +131,7 @@ export default function WordStatusArc({
   useEffect(() => {
     if (!anchor) return;
     const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
+      if (event.key === 'Escape') onClose('dismiss');
     };
     window.addEventListener('keydown', closeOnEscape);
     return () => window.removeEventListener('keydown', closeOnEscape);
@@ -128,15 +147,19 @@ export default function WordStatusArc({
 
   // Long-press → drag → release, in ONE finger: once the ring is open the same
   // press can be dragged onto a status chip and released there, so picking a
-  // status never requires lifting and tapping again. Releasing without moving
-  // keeps the ring open for a tap (the old flow); releasing after a drag that
-  // ended on empty space dismisses it.
+  // status never requires lifting and tapping again. BRK-01 (RECONCILED D1):
+  // releasing without choosing a chip closes the ring and hands the pressed
+  // run to the reader's expression selection ('release' close) — the old
+  // "ring stays open for a follow-up tap" path is retired.
   useEffect(() => {
     if (!anchor) return;
+    const startPoint = pressPointRef.current;
+    chipArmedRef.current = false;
     pointerRef.current = {
-      x: (anchor.left + anchor.right) / 2,
-      y: (anchor.top + anchor.bottom) / 2,
+      x: startPoint?.x ?? (anchor.left + anchor.right) / 2,
+      y: startPoint?.y ?? (anchor.top + anchor.bottom) / 2,
       moved: false,
+      handledTouch: false,
     };
     const hitTest = (x: number, y: number): ChoiceStatus | null => {
       const ring = layoutRef.current;
@@ -146,38 +169,103 @@ export default function WordStatusArc({
       CHOICES.forEach(({ status }, index) => {
         const point = ring.points[index];
         const distance = Math.hypot(x - point.x, y - point.y);
-        if (distance <= HIT / 2 + 8 && distance < bestDistance) {
+        if (distance <= HIT / 2 + 10 && distance < bestDistance) {
           bestDistance = distance;
           best = status;
         }
       });
       return best;
     };
-    const onPointerMove = (event: PointerEvent) => {
+    const handleMove = (x: number, y: number) => {
       const pointer = pointerRef.current;
       if (!pointer) return;
-      if (!pointer.moved && Math.hypot(event.clientX - pointer.x, event.clientY - pointer.y) > 12) {
+      if (!pointer.moved && Math.hypot(x - pointer.x, y - pointer.y) > 12) {
         pointer.moved = true;
       }
-      if (pointer.moved) setDragged(hitTest(event.clientX, event.clientY));
+      if (pointer.moved) setDragged(hitTest(x, y));
     };
-    const onPointerUp = (event: PointerEvent) => {
+    const handleEnd = (x: number, y: number) => {
       const pointer = pointerRef.current;
+      // The opening press ends here; its synthesized click follows within
+      // milliseconds and must be swallowed by the chips (see chip guard).
+      swallowChipClickUntilRef.current = performance.now() + 700;
       pointerRef.current = null;
       setDragged(null);
       if (!pointer) return;
-      // A long press released without dragging is not a choice — it leaves the
-      // ring open for a tap (and must never pick the chip that happens to sit
-      // near the word once the ring has been nudged inside the viewport).
-      if (!pointer.moved) return;
-      const target = hitTest(event.clientX, event.clientY);
-      // Dragging straight onto a chip still grades (an optional shortcut), but
-      // releasing anywhere else must do NOTHING — the ring stays open for a
-      // plain tap on a chip or a tap outside to dismiss.
+      // A long press released without dragging is not a status choice — it
+      // must never pick the chip that happens to sit near the word once the
+      // ring has been nudged inside the viewport. Per D1 it closes the ring
+      // and leaves the pressed run selected in the reader.
+      if (!pointer.moved) {
+        callbacksRef.current.onClose('release');
+        return;
+      }
+      const target = hitTest(x, y);
+      // Dragging straight onto a chip grades and discards the selection
+      // seed; releasing anywhere else closes the ring and keeps the seed.
       if (target) callbacksRef.current.onSelect(target);
+      else callbacksRef.current.onClose('release');
     };
-    // The browser took the gesture over (a scroll pan, say). Never grade from
-    // that — just drop the drag and leave the ring for a plain tap.
+    const onTouchMove = (event: TouchEvent) => {
+      const pointer = pointerRef.current;
+      if (!pointer) return;
+      // A second finger never drives the drag (pinch/palm noise).
+      if (event.touches.length > 1) return;
+      // Stop the scroll/pan recognizer from cancelling the touch gesture once
+      // the status ring owns the press.
+      if (event.cancelable) event.preventDefault();
+      pointer.handledTouch = true;
+      const touch = event.touches[0] ?? event.changedTouches[0];
+      if (touch) handleMove(touch.clientX, touch.clientY);
+    };
+    const onTouchEnd = (event: TouchEvent) => {
+      const pointer = pointerRef.current;
+      if (!pointer) {
+        // pointerup already ended the opening press (Chromium fires it
+        // first); still cancel that press's synthesized click.
+        if (performance.now() <= swallowChipClickUntilRef.current && event.cancelable) {
+          event.preventDefault();
+        }
+        return;
+      }
+      // The ring owns this press: cancel its synthesized click whether or
+      // not it dragged, so a release over an edge-clamped chip cannot grade
+      // through the click path (handleEnd above grades real drags itself).
+      if (event.cancelable) event.preventDefault();
+      const touch = event.changedTouches[0] ?? event.touches[0];
+      if (touch) {
+        handleEnd(touch.clientX, touch.clientY);
+      } else {
+        swallowChipClickUntilRef.current = performance.now() + 700;
+        pointerRef.current = null;
+        setDragged(null);
+      }
+    };
+    const onTouchCancel = () => {
+      pointerRef.current = null;
+      setDragged(null);
+    };
+    const onPointerMove = (event: PointerEvent) => {
+      const pointer = pointerRef.current;
+      if (!pointer) return;
+      if (event.pointerType === 'touch' && pointer.handledTouch) return;
+      handleMove(event.clientX, event.clientY);
+    };
+    const onPointerUp = (event: PointerEvent) => {
+      if (!pointerRef.current) return;
+      // Same ownership as the touchend cancel above: handleEnd grades a
+      // real drag, and this press's click must never grade a second time
+      // (or at all, when released without dragging over a chip).
+      if (event.cancelable) event.preventDefault();
+      handleEnd(event.clientX, event.clientY);
+    };
+    // Keep touch drags alive even if Chromium dispatches pointercancel after
+    // scroll inertia checks; only OS-level touchcancel aborts a touch drag.
+    // The browser/OS took the gesture over (scroll pan despite the hold
+    // guard, palm rejection, OS interruption): abort the drag WITHOUT grading
+    // and leave the ring open for a plain tap — the original semantics. The
+    // touchmove hold-guard in the readers should prevent this for scroll, but
+    // if a cancel still arrives, never pick a status from dead coordinates.
     const onPointerCancel = () => {
       pointerRef.current = null;
       setDragged(null);
@@ -185,10 +273,16 @@ export default function WordStatusArc({
     // Capture phase: the events are dispatched on the pressed word (touch keeps
     // implicit capture on it), so listening high on the window is what makes
     // the drag visible here.
+    window.addEventListener('touchmove', onTouchMove, { capture: true, passive: false });
+    window.addEventListener('touchend', onTouchEnd, { capture: true, passive: false });
+    window.addEventListener('touchcancel', onTouchCancel, true);
     window.addEventListener('pointermove', onPointerMove, true);
     window.addEventListener('pointerup', onPointerUp, true);
     window.addEventListener('pointercancel', onPointerCancel, true);
     return () => {
+      window.removeEventListener('touchmove', onTouchMove, true);
+      window.removeEventListener('touchend', onTouchEnd, true);
+      window.removeEventListener('touchcancel', onTouchCancel, true);
       window.removeEventListener('pointermove', onPointerMove, true);
       window.removeEventListener('pointerup', onPointerUp, true);
       window.removeEventListener('pointercancel', onPointerCancel, true);
@@ -224,6 +318,8 @@ export default function WordStatusArc({
     };
   })();
 
+  const extraFragments = anchor ? (highlightRects ?? []).filter((r) => !sameRect(r, anchor)) : [];
+
   return createPortal(
     <AnimatePresence>
       {anchor && layout && (
@@ -231,15 +327,20 @@ export default function WordStatusArc({
           <motion.button
             type="button"
             aria-label={t('reading.closeStatusChoicesAria')}
-            className="fixed inset-0 z-[118] cursor-default bg-transparent"
+            className="fixed inset-0 z-[118] cursor-default bg-transparent touch-none"
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            onPointerDown={() => { backdropArmedRef.current = true; }}
+            exit={{ opacity: 0, pointerEvents: 'none' }}
+            onPointerDown={() => {
+              backdropArmedRef.current = true;
+              // A fresh press: the opening press is over, so its swallow
+              // window must not cancel this press's synthesized click.
+              swallowChipClickUntilRef.current = 0;
+            }}
             onClick={() => {
               if (!backdropArmedRef.current) return; // the opening press's release
               backdropArmedRef.current = false;
-              onClose();
+              onClose('dismiss');
             }}
           />
           {/* The pressed word stays visible and becomes the centre of the
@@ -256,9 +357,27 @@ export default function WordStatusArc({
             }}
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
+            exit={{ opacity: 0, pointerEvents: 'none' }}
             transition={{ duration: 0.12 }}
           />
+          {extraFragments.map((frag, index) => (
+            <motion.div
+              key={`frag-${index}`}
+              data-slot="status-arc-word-fragment"
+              aria-hidden="true"
+              className="pointer-events-none fixed z-[116] rounded-md bg-primary/20 ring-1 ring-primary/40"
+              style={{
+                left: frag.left - 2,
+                top: frag.top - 1,
+                width: frag.right - frag.left + 4,
+                height: frag.bottom - frag.top + 2,
+              }}
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.12 }}
+            />
+          ))}
           <motion.div
             role="menu"
             aria-label={t('reading.setStatusForAria', { word })}
@@ -290,7 +409,22 @@ export default function WordStatusArc({
                     dragged === status && 'z-20',
                   )}
                   style={{ left: point.x, top: point.y }}
-                  onClick={() => onSelect(status)}
+                  onPointerDown={() => {
+                    chipArmedRef.current = true;
+                    swallowChipClickUntilRef.current = 0;
+                  }}
+                  onClick={() => {
+                    if (chipArmedRef.current) {
+                      chipArmedRef.current = false;
+                      onSelect(status);
+                      return;
+                    }
+                    // No pointerdown on this chip: the opening press's
+                    // synthesized click inside the swallow window. Outside
+                    // it, this is a keyboard/other non-pointer activation.
+                    if (performance.now() <= swallowChipClickUntilRef.current) return;
+                    onSelect(status);
+                  }}
                   onPointerEnter={() => setHovered(status)}
                   onPointerLeave={() => setHovered(null)}
                   onFocus={() => setHovered(status)}

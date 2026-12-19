@@ -1,6 +1,9 @@
 import { requestStructuredAi } from './aiClient.ts';
 import type { AiMessage, AiOptions } from './aiClient.ts';
-import type { WordAnnotation } from '../../types.ts';
+import { chapterPlainText } from '../chapterHtml.ts';
+import { findVocabularyMatch } from '../vocab.ts';
+import { foldForLookup } from '../fold.ts';
+import type { ReadingProgress, TextContent, WordAnnotation } from '../../types.ts';
 
 /** Per-feature budget (spec §3.4): card batches 1024 tokens, ≤10 cards. */
 export const CARDS_MAX_TOKENS = 1024;
@@ -89,6 +92,7 @@ export function buildCardsMessages({
     `Words in: ${language}. Translations in: ${translationLanguage}.`,
     trimmedTopic ? `Topic: ${trimmedTopic}.` : '',
     passage ? `Passage: ${passage}` : '',
+    passage ? 'Prefer words that appear verbatim in the passage; you may add one or two useful related words.' : '',
     'Pick useful words a learner would save; no proper nouns, no duplicates.',
     `Return ONLY a JSON object: {"cards":[{"word": string (max ${CARD_WORD_MAX}), "translation": string (max ${CARD_TRANSLATION_MAX}), "definition": string (max ${CARD_DEFINITION_MAX}, optional), "example": string (max ${CARD_EXAMPLE_MAX}, optional in ${language})}]}.`,
     `At most ${wanted} cards.`,
@@ -106,13 +110,95 @@ export function requestCardSet(input: CardRequestInput, opts: AiOptions): Promis
 
 /** Which of the generated cards already exist in the vocabulary (same key rule
  *  as AppContext). Duplicates are surfaced by the review step, never skipped
- *  silently. */
+ *  silently. Extra flags are additive:
+ *  - duplicateInBatch: a later card repeats an earlier word in the same batch.
+ *  - extracted: the word appears verbatim in the sent passage (passage mode).
+ */
 export function annotateExisting(
   cards: CardDraft[],
   vocabulary: Record<string, WordAnnotation>,
   language: string,
-): { card: CardDraft; existing?: WordAnnotation }[] {
-  return cards.map(card => ({ card, existing: vocabulary[cardKey(card.word, language)] }));
+  excerpt?: string,
+): { card: CardDraft; existing?: WordAnnotation; duplicateInBatch: boolean; extracted?: boolean }[] {
+  const seen = new Set<string>();
+  return cards.map(card => {
+    const key = foldForLookup(card.word, language);
+    const duplicateInBatch = seen.has(key);
+    seen.add(key);
+    return {
+      card,
+      existing: findVocabularyMatch(vocabulary, card.word, language)?.entry,
+      duplicateInBatch,
+      extracted: excerpt === undefined ? undefined : wordAppearsInExcerpt(card.word, excerpt, language),
+    };
+  });
+}
+
+const wordTokens = (value: string, locale?: string): string[] => {
+  const normalized = value.normalize('NFC');
+  let lowered: string;
+  if (locale) {
+    try { lowered = normalized.toLocaleLowerCase(locale); } catch { lowered = normalized.toLocaleLowerCase(); }
+  } else {
+    lowered = normalized.toLocaleLowerCase();
+  }
+  return lowered
+    .split(/[^\p{L}\p{N}\p{M}\u200C]+/u)
+    .filter(Boolean);
+};
+
+/** Exact-form check against the sent passage (no stemming, no fuzzy match). */
+export function wordAppearsInExcerpt(word: string, excerpt: string, locale?: string): boolean {
+  const target = wordTokens(word, locale);
+  if (target.length === 0) return false;
+  const source = wordTokens(excerpt, locale);
+  for (let start = 0; start + target.length <= source.length; start += 1) {
+    let matched = true;
+    for (let offset = 0; offset < target.length; offset += 1) {
+      if (source[start + offset] !== target[offset]) { matched = false; break; }
+    }
+    if (matched) return true;
+  }
+  return false;
+}
+
+/** §23 passage source: the saved reading position, not the first characters of
+ *  the book. `atSavedPosition` is false only when the text was never opened or
+ *  the saved position is the very beginning. */
+export interface PassageWindow {
+  excerpt: string;
+  chapterIndex: number;
+  chapterTitle?: string;
+  atSavedPosition: boolean;
+}
+
+export function passageWindow(
+  text: Pick<TextContent, 'content' | 'chapters'>,
+  progress: Pick<ReadingProgress, 'chapterIndex' | 'anchor'> | undefined,
+  max: number = CARDS_EXCERPT_MAX,
+): PassageWindow {
+  const chapters = text.chapters ?? [];
+  const chapterIndex = progress && progress.chapterIndex >= 0 && progress.chapterIndex < chapters.length
+    ? progress.chapterIndex
+    : -1;
+  const source = chapterIndex >= 0 ? chapterPlainText(chapters[chapterIndex].html) : (text.content ?? '');
+  const chapterTitle = chapterIndex >= 0 ? chapters[chapterIndex].title : undefined;
+  if (!source) return { excerpt: '', chapterIndex, chapterTitle, atSavedPosition: false };
+  const anchor = Math.max(0, Math.min(progress?.anchor ?? 0, source.length));
+  // Start a little before the saved anchor so the visible paragraph is whole,
+  // then snap back to a sentence boundary within a bounded distance.
+  let start = Math.max(0, anchor - 120);
+  const before = source.slice(0, start);
+  const boundary = Math.max(
+    before.lastIndexOf('. '),
+    before.lastIndexOf('! '),
+    before.lastIndexOf('? '),
+    before.lastIndexOf('؟ '),
+    before.lastIndexOf('۔ '),
+  );
+  if (boundary >= 0 && start - boundary < 240) start = boundary + 2;
+  const excerpt = source.slice(start, start + Math.max(0, max)).trim();
+  return { excerpt, chapterIndex, chapterTitle, atSavedPosition: anchor > 0 };
 }
 
 /** annotation payload for saveWord: `example` maps to `usageContext` — there is

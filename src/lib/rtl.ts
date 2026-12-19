@@ -20,6 +20,18 @@ const RTL_LANGUAGE_IDS = new Set([
   'yi',    // Yiddish
 ]);
 
-/** True when the language's script reads right-to-left. */
-export const isRtlLanguage = (languageId: string): boolean =>
-  RTL_LANGUAGE_IDS.has(languageId.trim().toLowerCase());
+/**
+ * True when the language's script reads right-to-left.
+ *
+ * Default is the historical exact match on the bare language id. Android
+ * call sites opt in with `allowRegionTags` so region-tagged ids (`fa-IR`,
+ * `ar-EG`, `ar_EG`, script subtags like `fa-Arab`) also count there — the
+ * primary subtag decides — while every other platform and surface (web/iOS
+ * readers, forms) keeps the exact-match behavior unchanged.
+ */
+export const isRtlLanguage = (languageId: string, allowRegionTags = false): boolean => {
+  const normalized = languageId.trim().toLowerCase();
+  if (!allowRegionTags) return RTL_LANGUAGE_IDS.has(normalized);
+  const primary = normalized.replace(/_/g, '-').split('-')[0] ?? '';
+  return RTL_LANGUAGE_IDS.has(primary);
+};

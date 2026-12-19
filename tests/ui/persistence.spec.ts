@@ -57,29 +57,40 @@ const state = {
 };
 
 async function clickNav(page: Page, name: RegExp) {
-  const sidebarButton = page.locator('aside').getByRole('button', { name });
-  if (await sidebarButton.isVisible()) {
-    await sidebarButton.click();
-    return;
-  }
-  await page.locator('nav.app-bottom-bar').getByRole('button', { name }).click();
+  // Wait for either navigation surface to mount after hydration.
+  await page.locator('aside:visible, nav.app-bottom-bar:visible').getByRole('button', { name }).click();
 }
 
 /** Pick a value from a Select identified by its accessible name. */
 async function pickOption(page: Page, triggerLabel: string, option: string) {
-  await page.locator(`[data-slot="select-trigger"][aria-label="${triggerLabel}"]`).click();
+  const trigger = page.locator(`[data-slot="select-trigger"][aria-label="${triggerLabel}"]`);
+  if (!(await trigger.isVisible())) {
+    // Below md the Library filters collapse behind the Filters toggle
+    // (#library-filters); open it so the trigger becomes visible. The
+    // toggle may mount a beat after the first visibility probe, and it
+    // must only be clicked while collapsed (aria-expanded="false").
+    const toggle = page.locator('[aria-controls="library-filters"]');
+    if (await toggle.getAttribute('aria-expanded').then(v => v !== 'true').catch(() => false)) {
+      await toggle.click({ timeout: 5_000 }).catch(() => undefined);
+    }
+  }
+  await trigger.click();
   await page.locator('[data-slot="select-item"]').filter({ hasText: option }).first().click();
 }
 
 /** The restored top word is on the anchor's line: never past it, and at most a
     line earlier (lines hold well under 120 characters at these font sizes). */
 async function expectSameLine(page: Page, wordSelector: string, anchor: number) {
+  // Restore may still be settling (anchor effect after layout); poll for
+  // convergence to the contract rather than sampling mid-adjust.
+  await expect.poll(() => topWordOffset(page, wordSelector)).toBeLessThanOrEqual(anchor);
   const top = await topWordOffset(page, wordSelector);
-  expect(top).toBeLessThanOrEqual(anchor);
+  expect(top).toBeGreaterThanOrEqual(0);
   expect(anchor - top).toBeLessThan(120);
 }
 
-const cards = (page: Page) => page.locator('[data-slot="card"]');
+// Unified library (Phase 2): grid/list card slots replace the legacy card.
+const cards = (page: Page) => page.locator('[data-slot="library-card-grid"], [data-slot="library-card-list"]');
 const cardFor = (page: Page, title: string) => cards(page).filter({ hasText: title });
 const cardTitles = (page: Page) => cards(page).locator('h3');
 
@@ -87,10 +98,20 @@ const cardTitles = (page: Page) => cards(page).locator('h3');
 const savedState = (page: Page) =>
   page.evaluate(() => JSON.parse(localStorage.getItem('briklet_app_state') ?? '{}'));
 
+/** Reveal overlay chrome (Escape) so Back is clickable on web. */
+async function revealChrome(page: Page) {
+  const top = page.locator('[data-slot="reader-chrome-top"]');
+  if (!(await top.isVisible())) await page.keyboard.press('Escape');
+  await expect(top).toBeVisible();
+}
+
 async function openText(page: Page, title: string) {
   await clickNav(page, /^Library/);
-  await cardFor(page, title).getByRole('button', { name: /Start Reading|Continue/ }).click();
-  await expect(page.getByRole('heading', { name: title })).toBeVisible();
+  // Whole-card tap opens the book (stretched button, no CTA row).
+  await cardFor(page, title).getByRole('button', { name: `Open book: ${title}` }).click();
+  // Immersive web reader: title lives in the hidden chrome; word spans
+  // prove the reader opened (flat data-start, chaptered data-word).
+  await expect(page.locator('span[data-start], span[data-word]').first()).toBeVisible();
 }
 
 /**
@@ -115,8 +136,12 @@ const topWordOffset = (page: Page, wordSelector: string) =>
     let offset = 0;
     let node = walker.nextNode();
     while (node) {
+      // Mirror lib/readingAnchor.ts: injected chapter-title text is
+      // display-only and does not count toward document offsets (the app
+      // skips it when saving AND restoring, so measurements must too).
+      const injected = !!(node as Text).parentElement?.closest('[data-injected-heading]');
       if (word.contains(node)) return offset;
-      offset += (node as Text).data.length;
+      if (!injected) offset += (node as Text).data.length;
       node = walker.nextNode();
     }
     return -1;
@@ -200,7 +225,7 @@ test('each screen remembers its own language filter', async ({ page }) => {
   // Vocabulary's status filter persists too, and independently of Library's.
   await pickOption(page, 'Vocabulary status filter', 'Learning');
   await clickNav(page, /^Library/);
-  await expect(page.locator('[data-slot="select-trigger"][aria-label="Library status filter"]')).toContainText('All statuses');
+  await expect(page.locator('[data-slot="select-trigger"][aria-label="Library status filter"]')).toContainText('Vocabulary status');
   await clickNav(page, /^Vocabulary/);
   await expect(page.locator('[data-slot="select-trigger"][aria-label="Vocabulary status filter"]')).toContainText('Learning');
 });
@@ -209,10 +234,10 @@ test('the completion filter selects by word-processing status and combines with 
   await page.goto('/');
   await clickNav(page, /^Library/);
 
-  // Every card advertises its status, so the filter is never a mystery.
-  await expect(cardFor(page, 'German Finished Text').locator('[data-slot="word-status"]')).toHaveAttribute('data-status', 'finished');
-  await expect(cardFor(page, 'German Long Text').locator('[data-slot="word-status"]')).toHaveAttribute('data-status', 'in-progress');
-  await expect(cardFor(page, 'Persian Fresh Text').locator('[data-slot="word-status"]')).toHaveAttribute('data-status', 'not-started');
+  // The filter groups books by vocabulary coverage, independently of reading position.
+  await expect(cardFor(page, 'German Finished Text').getByRole('progressbar')).toHaveAttribute('aria-label', 'Vocabulary coverage: 100%');
+  await expect(cardFor(page, 'German Long Text').getByRole('progressbar')).toHaveAttribute('aria-label', 'Vocabulary coverage: 50%');
+  await expect(cardFor(page, 'Persian Fresh Text').getByRole('progressbar')).toHaveAttribute('aria-label', 'Vocabulary coverage: 0%');
 
   await pickOption(page, 'Library status filter', 'Finished');
   await expect(cardTitles(page)).toHaveCount(1);
@@ -250,15 +275,15 @@ test('reading to the end does not finish a text; only classifying its words does
     .toBeGreaterThan(maxTop - 50);
 
 
+  await revealChrome(page);
   await page.getByRole('button', { name: 'Back to library' }).click();
 
   // The position was remembered, but the word-processing status is unchanged:
   // gamma + delta are still unclassified.
-  await expect(cardFor(page, 'German Long Text').locator('[data-slot="word-status"]'))
-    .toHaveAttribute('data-status', 'in-progress');
+  await expect(cardFor(page, 'German Long Text').getByRole('progressbar')).toHaveAttribute('aria-label', 'Vocabulary coverage: 50%');
   await expect(cardFor(page, 'German Long Text')).toContainText('50%');
   await expect(page.locator('[data-slot="select-trigger"][aria-label="Library status filter"]'))
-    .toContainText('All statuses');
+    .toContainText('Vocabulary status');
 });
 
 test('a text reopens where the reader stopped, using a text anchor rather than pixels', async ({ page }) => {
@@ -274,6 +299,7 @@ test('a text reopens where the reader stopped, using a text anchor rather than p
   expect(typeof anchor).toBe('number');
 
   // Leaving the reader must not clobber the position with a detached-DOM 0.
+  await revealChrome(page);
   await page.getByRole('button', { name: 'Back to library' }).click();
   const afterBack = (await savedState(page)).readingProgress['de-long'];
   expect(afterBack.anchor).toBe(anchor);
@@ -288,6 +314,7 @@ test('a text reopens where the reader stopped, using a text anchor rather than p
   // case pixel offsets cannot survive but a text anchor can. The reader is
   // closed first so nothing can scroll or re-measure behind our back — wait for
   // it to actually go, since it lingers through its exit animation.
+  await revealChrome(page);
   await page.getByRole('button', { name: 'Back to library' }).click();
   await expect(page.locator('[data-slot="reader-scroll"]')).toHaveCount(0);
   const viewport = page.viewportSize()!;
@@ -325,10 +352,201 @@ test('a chapter book reopens in the chapter and at the position it was left', as
 
   const progress = (await savedState(page)).readingProgress['de-book'];
   expect(progress.chapterIndex).toBe(0);
-  expect(Math.abs(progress.scrollTop - savedScrollTop)).toBeLessThanOrEqual(5);
+  // Saved scrollTop converges after the debounce write + layout settle;
+  // the anchor above is the strict invariant, pixels may trail briefly.
+  await expect.poll(async () => {
+    const cur = (await savedState(page)).readingProgress?.['de-book']?.scrollTop ?? -99999;
+    return Math.abs(cur - savedScrollTop);
+  }).toBeLessThanOrEqual(5);
 
+  await revealChrome(page);
   await page.getByRole('button', { name: 'Back to library' }).click();
   await openText(page, 'German Chapter Book');
   await expect.poll(() => readerScrollTop(page)).toBeGreaterThan(200);
   await expectSameLine(page, 'span[data-word]', progress.anchor);
+});
+
+test('library layout choice persists across restart (settings.libraryLayout)', async ({ page }) => {
+  await page.goto('/');
+  await clickNav(page, /^Library/);
+
+  // Default is the bookshelf grid (older saves without the field land here too).
+  await expect(page.getByRole('button', { name: /Bookshelf layout/ })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('[data-slot="library-card-grid"]').first()).toBeVisible();
+
+  await page.getByRole('button', { name: /List layout/ }).click();
+  await expect(page.getByRole('button', { name: /List layout/ })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('[data-slot="library-card-list"]').first()).toBeVisible();
+  await expect.poll(async () => (await savedState(page)).settings?.libraryLayout).toBe('list');
+
+  // Restart: the persisted choice, not the default, decides the first render.
+  await page.reload();
+  await clickNav(page, /^Library/);
+  await expect(page.getByRole('button', { name: /List layout/ })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('[data-slot="library-card-list"]').first()).toBeVisible();
+  await expect(page.locator('[data-slot="library-card-grid"]')).toHaveCount(0);
+
+  // And back to grid, persisted the same way.
+  await page.getByRole('button', { name: /Bookshelf layout/ }).click();
+  await page.reload();
+  await clickNav(page, /^Library/);
+  await expect(page.getByRole('button', { name: /Bookshelf layout/ })).toHaveAttribute('aria-pressed', 'true');
+  await expect.poll(async () => (await savedState(page)).settings?.libraryLayout).toBe('grid');
+});
+
+test('a flat text reopens at the saved anchor after a full page reload', async ({ page }) => {
+  await page.goto('/');
+  await openText(page, 'German Long Text');
+  await scrollReaderTo(page, 1200);
+  const savedScrollTop = await readerScrollTop(page);
+  expect(savedScrollTop).toBeGreaterThan(200);
+  await expect.poll(async () => (await savedState(page)).readingProgress?.['de-long']?.anchor).toBeGreaterThan(100);
+  const anchor = (await savedState(page)).readingProgress['de-long'].anchor as number;
+
+  await page.reload();
+  await openText(page, 'German Long Text');
+  await expect.poll(() => readerScrollTop(page)).toBeGreaterThan(200);
+  await expectSameLine(page, 'span[data-start]', anchor);
+});
+
+test('a chapter book reopens at the saved anchor after a full page reload', async ({ page }) => {
+  await page.goto('/');
+  await openText(page, 'German Chapter Book');
+  await scrollReaderTo(page, 900);
+  const savedScrollTop = await readerScrollTop(page);
+  expect(savedScrollTop).toBeGreaterThan(200);
+  await expect.poll(async () => (await savedState(page)).readingProgress?.['de-book']?.anchor).toBeGreaterThan(100);
+  const progress = (await savedState(page)).readingProgress['de-book'];
+  expect(progress.chapterIndex).toBe(0);
+
+  await page.reload();
+  await openText(page, 'German Chapter Book');
+  await expect.poll(() => readerScrollTop(page)).toBeGreaterThan(200);
+  await expectSameLine(page, 'span[data-word]', progress.anchor);
+});
+
+// --- Batch C: DATA-01 hydration guard + durable import/clear ----------------
+
+/** The Settings entry wherever the current breakpoint puts it. */
+async function openSettingsPage(page: Page) {
+  const entry = page.getByRole('button', { name: 'Settings', exact: true }).filter({ visible: true }).first();
+  await expect(entry).toBeVisible();
+  await entry.click();
+}
+
+/** Titles currently stored in IndexedDB (the source of truth, not a mirror). */
+async function idbTitles(page: Page): Promise<string[]> {
+  return page.evaluate(async () => {
+    const value = await new Promise<unknown>((resolve, reject) => {
+      const req = indexedDB.open('briklet-db', 1);
+      req.onupgradeneeded = () => {
+        if (!req.result.objectStoreNames.contains('state')) req.result.createObjectStore('state');
+      };
+      req.onsuccess = () => {
+        const db = req.result;
+        const get = db.transaction('state', 'readonly').objectStore('state').get('app');
+        get.onsuccess = () => { resolve(get.result); db.close(); };
+        get.onerror = () => reject(get.error);
+      };
+      req.onerror = () => reject(req.error);
+    });
+    const texts = (value as { texts?: Array<{ title: string }> } | null)?.texts ?? [];
+    return texts.map((t) => t.title);
+  });
+}
+
+test('DATA-01: premature pagehide/visibilitychange before hydration cannot overwrite IndexedDB with defaults', async ({ page }) => {
+  // Boot once so the seeded state is really committed to IndexedDB.
+  await page.goto('/');
+  await clickNav(page, /^Library/);
+  await expect(cardTitles(page)).toHaveCount(4);
+  await expect.poll(() => idbTitles(page)).toContain('German Long Text');
+
+  // Arm the trap for the NEXT load: no localStorage mirror (so the boot
+  // snapshot is the factory defaults), mirror writes blocked, the document
+  // reports "hidden", and pagehide/beforeunload/visibilitychange fire every
+  // 10ms from before the app scripts run — straight through the hydration
+  // window. flushPersist must stay gated on hydration or these flushes
+  // would overwrite IndexedDB with the default sample state.
+  await page.addInitScript(() => {
+    if (sessionStorage.getItem('briklet-data01-trap') !== '1') return;
+    localStorage.removeItem('briklet_app_state');
+    const originalSetItem = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (this: Storage, k: string, v: string) {
+      if (this === localStorage && k === 'briklet_app_state') return;
+      return originalSetItem.call(this, k, v);
+    };
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+    const started = Date.now();
+    const timer = setInterval(() => {
+      window.dispatchEvent(new Event('pagehide'));
+      window.dispatchEvent(new Event('beforeunload'));
+      document.dispatchEvent(new Event('visibilitychange'));
+      if (Date.now() - started > 2500) clearInterval(timer);
+    }, 10);
+  });
+  await page.evaluate(() => sessionStorage.setItem('briklet-data01-trap', '1'));
+
+  await page.reload();
+  await clickNav(page, /^Library/);
+  await expect(cardFor(page, 'German Long Text')).toBeVisible();
+  // Let the trap interval and the post-hydration debounce both expire, then
+  // prove IndexedDB still holds the seeded library, not the defaults.
+  await page.waitForTimeout(800);
+  await expect.poll(() => idbTitles(page)).toContain('German Long Text');
+  expect(await idbTitles(page)).not.toContain('Sample: The North Wind and the Sun');
+});
+
+test('durable import survives an immediate reload (no debounce wait)', async ({ page }) => {
+  await page.goto('/');
+  await openSettingsPage(page);
+
+  const importedTitle = 'Imported Durable Title';
+  const payload = {
+    schemaVersion: 10,
+    texts: [{ id: 'imported-1', title: importedTitle, content: 'durable imported text', language: 'de', createdAt: 1, updatedAt: 2 }],
+    vocabulary: {},
+    languages: state.languages,
+    settings: {
+      fontSize: 18, lineHeight: 1.6, useBookFont: true, readerMode: 'scrolled',
+      doubleTapAction: 'ignore',
+      ankiExportFields: { definition: true, imageUrl: true, tags: true, sourceText: true },
+      sidebarCollapsed: false, hideParentWords: false, uiLocale: 'en', homeLanguage: 'de',
+      ai: { enabled: false, mode: 'own-key', provider: 'openrouter', openRouterModel: 'test/model', anthropicModel: 'test/anthropic', translationTarget: 'de' },
+    },
+    gamification: (await savedState(page)).gamification,
+    readingProgress: {},
+  };
+  await page.locator('input[type="file"][accept=".json"]').setInputFiles({
+    name: 'durable-import.json',
+    mimeType: 'application/json',
+    buffer: Buffer.from(JSON.stringify(payload), 'utf8'),
+  });
+  // The toast only appears after the durable write resolves; reloading
+  // immediately must still boot the imported library.
+  await expect(page.getByText('Backup imported successfully!', { exact: true })).toBeVisible();
+  await page.reload();
+  await clickNav(page, /^Library/);
+  await expect(cardFor(page, importedTitle)).toBeVisible();
+});
+
+test('durable clear survives an immediate reload (no debounce wait)', async ({ page }) => {
+  await page.goto('/');
+  await openSettingsPage(page);
+
+  await page.getByRole('button', { name: 'Clear All Data', exact: true }).first().click();
+  await expect(page.locator('[role="dialog"]')).toBeVisible();
+  await page.getByRole('button', { name: 'Delete Everything', exact: true }).click();
+  await expect(page.getByText('All data cleared', { exact: true })).toBeVisible();
+
+  // Reload inside the old 500ms debounce window: the seeded library must
+  // stay gone (the reset state was awaited into IndexedDB before the toast).
+  await page.reload();
+  await expect.poll(async () =>
+    ((await savedState(page)).texts ?? []).map((t: { id: string }) => t.id)).not.toContain('de-long');
+  // Prove hydration actually landed (factory samples are the new library)
+  // before asserting the seeded books are absent from the rendered cards.
+  await expect.poll(() => idbTitles(page)).toContain('Sample: The North Wind and the Sun');
+  await clickNav(page, /^Library/);
+  await expect(cardFor(page, 'German Long Text')).toHaveCount(0);
 });

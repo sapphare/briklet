@@ -17,14 +17,15 @@
  * saveState / getStorageInfo and the facade routes.
  */
 
-import { AppState } from '../types';
-import { loadState as idbLoad, saveState as idbSave } from './db';
+import type { AppState } from '../types.ts';
+import { loadState as idbLoad, saveState as idbSave } from './db.ts';
 
 export interface StorageInfo {
   kind: 'desktop' | 'browser';
   path?: string;       // desktop: absolute path of the data folder
   file?: string;       // desktop: state file name inside the folder
   sizeBytes?: number;  // desktop: state file size on disk; browser: best-effort estimate
+  revision?: string | null; // desktop: sha256 revision of the state file bytes
   canChangeFolder: boolean;
 }
 
@@ -43,18 +44,36 @@ export interface SyncStatus {
 /** The surface the Python (pywebview) side exposes as window.pywebview.api.
  *  All methods are required — macos/app.py's Api class defines every one;
  *  absence of the bridge itself is modeled by `api?` on the window object. */
+/** Bridge save result (Batch C): success / conflict / busy / structured error. */
+export type DesktopSaveResult =
+  | { revision?: string | null }
+  | { conflict: true; revision: string | null }
+  | { busy: true; error: string }
+  | { error: string };
+
 interface DesktopApi {
   load_state: () => Promise<string | null>;
-  save_state: (json: string) => Promise<void>;
-  get_storage_info: () => Promise<{ path: string; file: string; size_bytes: number }>;
+  /** Batch C bundle read (older shells may lack it — callers fall back). */
+  load_state_bundle?: () => Promise<{ state: string | null; revision: string | null } | { error: string }>;
+  save_state: (json: string, expected_revision?: string | null) => Promise<DesktopSaveResult | void>;
+  get_storage_info: () => Promise<{ path: string; file: string; size_bytes: number; revision?: string | null }>;
   get_sync_status: () => Promise<{ root: string | null; roots: Array<{ name: string; path: string }> }>;
   change_data_folder: (path: string) => Promise<{ cancelled: boolean; adopted?: boolean; error?: string }>;
   choose_data_folder: () => Promise<{ cancelled: boolean; adopted?: boolean; error?: string }>;
   reveal_in_finder: () => Promise<void>;
   open_external: (url: string) => Promise<void>;
+  /** Backup export (newer shells): native SAVE dialog + atomic write. */
+  save_backup?: (filename: string, content: string) => Promise<DesktopBackupSaveResult>;
 }
 
+/** Bridge result for a desktop backup save: no paths ever cross back. */
+export type DesktopBackupSaveResult =
+  | { status: 'saved' }
+  | { status: 'cancelled' }
+  | { error: string };
+
 const getDesktopApi = (): DesktopApi | null => {
+  if (typeof window === 'undefined') return null;
   const api = (window as unknown as { pywebview?: { api?: DesktopApi } }).pywebview?.api;
   return api && typeof api.load_state === 'function' ? api : null;
 };
@@ -83,6 +102,92 @@ export const saveState = async (state: AppState): Promise<void> => {
   await idbSave(state);
 };
 
+export interface StateBundle<T> {
+  state: T | null;
+  revision: string | null;
+  error?: string;
+}
+
+/**
+ * Load state together with the on-disk revision (Batch C live sync).
+ * Desktop uses `load_state_bundle` when the shell provides it (state +
+ * sha256 revision of the exact bytes read) and falls back to legacy
+ * `load_state` with a null revision. A JSON parse failure or a bridge
+ * error surfaces as a structured `error` (never a throw, never partial
+ * state) so callers can refuse to clobber the disk. Browser returns the
+ * IndexedDB state with a null revision.
+ */
+export const loadStateBundle = async <T = AppState>(): Promise<StateBundle<T>> => {
+  const api = getDesktopApi();
+  if (api) {
+    try {
+      if (typeof api.load_state_bundle === 'function') {
+        const bundle = await api.load_state_bundle();
+        if ('error' in bundle && typeof bundle.error === 'string') {
+          return { state: null, revision: null, error: bundle.error };
+        }
+        const raw = (bundle as { state: string | null }).state;
+        if (!raw) return { state: null, revision: null };
+        try {
+          return { state: JSON.parse(raw) as T, revision: (bundle as { revision?: string | null }).revision ?? null };
+        } catch {
+          return { state: null, revision: null, error: 'STATE_UNREADABLE' };
+        }
+      }
+      const raw = await api.load_state();
+      if (!raw) return { state: null, revision: null };
+      try {
+        return { state: JSON.parse(raw) as T, revision: null };
+      } catch {
+        return { state: null, revision: null, error: 'STATE_UNREADABLE' };
+      }
+    } catch {
+      return { state: null, revision: null, error: 'STATE_UNREADABLE' };
+    }
+  }
+  return { state: await idbLoad<T>(), revision: null };
+};
+
+export type CheckedSaveResult =
+  | { ok: true; revision: string | null }
+  | { ok: false; conflict: true; revision: string | null }
+  | { ok: false; busy: true; error: string }
+  | { ok: false; error: string };
+
+/**
+ * Revision-checked save (Batch C): desktop passes the expected on-disk
+ * revision so a concurrent external write is reported as a conflict
+ * instead of being overwritten; a legacy bridge that returns nothing is
+ * treated as an unconditional success with a null revision. Browser
+ * reduces to the plain IndexedDB save its caller already uses.
+ */
+export const saveStateChecked = async (
+  state: AppState,
+  expectedRevision: string | null,
+): Promise<CheckedSaveResult> => {
+  const api = getDesktopApi();
+  if (api) {
+    if (typeof api.save_state !== 'function') {
+      return { ok: false, error: 'STATE_UNREADABLE' };
+    }
+    let result: DesktopSaveResult | void;
+    try {
+      result = await api.save_state(JSON.stringify(state), expectedRevision);
+    } catch {
+      return { ok: false, error: 'STATE_UNREADABLE' };
+    }
+    if (result === undefined || result === null) {
+      return { ok: true, revision: null };
+    }
+    if ('busy' in result && result.busy) return { ok: false, busy: true, error: result.error || 'STATE_BUSY' };
+    if ('conflict' in result && result.conflict) return { ok: false, conflict: true, revision: result.revision ?? null };
+    if ('error' in result && typeof result.error === 'string') return { ok: false, error: result.error };
+    return { ok: true, revision: ('revision' in result ? result.revision ?? null : null) };
+  }
+  await idbSave(state);
+  return { ok: true, revision: null };
+};
+
 /** Where the data lives + how big it is — shown in Settings → Data & Storage. */
 export const getStorageInfo = async (): Promise<StorageInfo> => {
   const api = getDesktopApi();
@@ -93,6 +198,7 @@ export const getStorageInfo = async (): Promise<StorageInfo> => {
       path: info.path,
       file: info.file,
       sizeBytes: info.size_bytes,
+      revision: info.revision ?? null,
       canChangeFolder: true,
     };
   }
@@ -138,6 +244,32 @@ export const chooseDataFolder = async (): Promise<{ cancelled: boolean; adopted?
   const api = getDesktopApi();
   if (!api?.choose_data_folder) return { cancelled: true };
   return api.choose_data_folder();
+};
+
+/**
+ * Desktop backup export through the native SAVE dialog (macos/app.py
+ * `Api.save_backup`): pywebview's WKWebView silently ignores
+ * `<a download>`, so the browser download route would fake success.
+ * Returns null when there is no desktop bridge method to call (older
+ * shells) so the caller can decide; bridge failures surface as a
+ * generic path-free error, never a throw with local details.
+ */
+export const saveDesktopBackup = async (
+  filename: string,
+  content: string,
+): Promise<DesktopBackupSaveResult | null> => {
+  const api = getDesktopApi();
+  if (!api?.save_backup) return null;
+  try {
+    const result = await api.save_backup(filename, content);
+    if (result && typeof result === 'object' && 'status' in result) {
+      if (result.status === 'saved') return { status: 'saved' };
+      if (result.status === 'cancelled') return { status: 'cancelled' };
+    }
+    return { error: 'BACKUP_WRITE_FAILED' };
+  } catch {
+    return { error: 'BACKUP_WRITE_FAILED' };
+  }
 };
 
 /** Desktop only: reveal the data folder (state file) in Finder. No-op elsewhere. */

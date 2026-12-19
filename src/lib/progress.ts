@@ -1,5 +1,6 @@
 import type { WordAnnotation } from '../types';
 import { isPhrase, phraseParts } from './phrases.ts';
+import { buildRecognitionIndex, resolveRecognizedWord } from './vocab.ts';
 
 /** How much of a text's unique normalized vocabulary is annotated. */
 export interface TextWordCoverage {
@@ -38,10 +39,10 @@ export const textWordCoverage = (
       .flatMap(v => phraseParts(v.word)),
   );
 
+  const recognitionIndex = buildRecognitionIndex(vocabulary, language);
   const annotated = uniqueWords.filter(word => {
     if (phraseWords.has(word)) return true;
-    const key = `${word}_${language}`;
-    return !!vocabulary[key];
+    return !!resolveRecognizedWord(vocabulary, word, language, recognitionIndex);
   }).length;
 
   return { total: uniqueWords.length, annotated };

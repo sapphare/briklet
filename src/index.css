@@ -1,14 +1,17 @@
 @import "tailwindcss";
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
-@import "@fontsource-variable/geist";
-@import "@fontsource-variable/space-grotesk";
-@import "@fontsource-variable/jetbrains-mono";
+/* Local copies of the fontsource variable fonts (src/assets/fonts.css).
+   This checkout's node_modules is a symlink outside the app root, so Vite's
+   fs guard 403s the packages' /@fs/...woff2 URLs in dev — local assets keep
+   the guard intact instead of widening server.fs.allow. */
+@import "./assets/fonts.css";
 
 @custom-variant dark (&:is(.dark *));
 
 @theme inline {
     --font-heading: "Space Grotesk Variable", "Space Grotesk", system-ui, sans-serif;
+    --font-editorial: "Source Serif 4", "Source Serif Pro", "Noto Serif", Georgia, serif;
     --font-sans: "Geist Variable", "Inter", system-ui, -apple-system, sans-serif;
     --font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, monospace;
     --color-sidebar-ring: var(--sidebar-ring);
@@ -35,6 +38,8 @@
     --color-secondary-foreground: var(--secondary-foreground);
     --color-secondary: var(--secondary);
     --color-primary-foreground: var(--primary-foreground);
+    --color-primary-hover: var(--primary-hover);
+    --color-primary-text: var(--primary-text);
     --color-primary: var(--primary);
     --color-popover-foreground: var(--popover-foreground);
     --color-popover: var(--popover);
@@ -42,105 +47,200 @@
     --color-card: var(--card);
     --color-foreground: var(--foreground);
     --color-background: var(--background);
-    --radius-sm: calc(var(--radius) * 0.6);
-    --radius-md: calc(var(--radius) * 0.8);
-    --radius-lg: var(--radius);
-    --radius-xl: calc(var(--radius) * 1.4);
-    --radius-2xl: calc(var(--radius) * 1.8);
-    --radius-3xl: calc(var(--radius) * 2.2);
-    --radius-4xl: calc(var(--radius) * 2.6);
+    --radius-xs: 6px;
+    --radius-sm: 8px;
+    --radius-md: 10px;
+    --radius-lg: 12px;
+    --radius-xl: 16px;
+    --radius-2xl: 20px;
+    --radius-3xl: 24px;
+    --radius-4xl: 28px;
     --radius-pill: 9999px;
     --radius-control: var(--control-radius);
 }
 
 :root {
+    /* Shared shell header height (64px): sidebar brand block, app top bar,
+       reader top chrome and every offset derived from them use this one
+       token (+ safe-area) so their hairlines/control centers align. */
+    --app-header-h: 4rem;
     --app-safe-top: var(--safe-area-inset-top, env(safe-area-inset-top, 0px));
     --app-safe-bottom: var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px));
-    /* Brick theme: warm cream canvas, brick-orange accent, warm hairlines.
-       Ported from brikleeet-new's token set. */
-    --background: #F9F8F3;
-    --foreground: #1C1C1A;
-    --card: #FFFFFF;
-    --card-foreground: #1C1C1A;
-    --popover: #FFFFFF;
-    --popover-foreground: #1C1C1A;
+    /* Paper / Ink / Vermilion. Brand restored to ed3074fc (#C34A2C light,
+       #D35A3C dark); secondary/accent foregrounds stay ink — vermilion text
+       on the cream accent fills is 4.20:1 (< 4.5 for text). Contrast pairs
+       verified numerically in redesign-shots/color-restore/implementation.md. */
+    --background: #F7F5EF;
+    --foreground: #24231F;
+    --card: #FFFCF6;
+    --card-foreground: #24231F;
+    --popover: #FFFDF9;
+    --popover-foreground: #24231F;
     --primary: #C34A2C;
+    --primary-hover: #AD3F26;
+    /* Small brand-colored TEXT on surfaces: darker vermilion cousin of the
+       fill (5.66:1 on --background, 6.03:1 on --card). The fill itself is
+       4.44:1 on the window background — fine for large marks/icons, short
+       for small text. Fills stay exactly #C34A2C. */
+    --primary-text: #A93E24;
     --primary-foreground: #FFFFFF;
-    --secondary: #F1EFE3;
-    --secondary-foreground: #C34A2C;
-    --muted: #F1EFE3;
-    --muted-foreground: #706F66;
-    --accent: #F1EFE3;
-    --accent-foreground: #C34A2C;
-    --destructive: oklch(0.577 0.245 27.325);
-    --border: #E5E2D1;
-    --input: #E5E2D1;
+    --secondary: #EFEBE1;
+    --secondary-foreground: #24231F;
+    --muted: #EFEBE1;
+    --muted-foreground: #6B675C;
+    --accent: #EFEBE1;
+    --accent-foreground: #24231F;
+    --destructive: #B42318;
+    --border: #DED9CB;
+    --border-strong: #8C8677;
+    --input: #8C8677;
     --ring: #C34A2C;
     --chart-1: #C34A2C;
     --chart-2: #E36F1C;
-    --chart-3: #84CC16;
-    --chart-4: #10B981;
-    --chart-5: #3B82F6;
-    --radius: 1rem;
-    /* Controls are brick rectangles: rounded, never pills. Pills stay only on
-       shapes that carry that meaning (switches, tags, badges). */
-    --control-radius: 1rem;
-    --sidebar: #F9F8F3;
-    --sidebar-foreground: #1C1C1A;
+    --chart-3: #EAB308;
+    --chart-4: #84CC16;
+    --chart-5: #22C55E;
+    --radius: 12px;
+    --control-radius: 12px;
+    --sidebar: #F2EFE6;
+    --sidebar-foreground: #24231F;
     --sidebar-primary: #C34A2C;
     --sidebar-primary-foreground: #FFFFFF;
-    --sidebar-accent: #F1EFE3;
-    --sidebar-accent-foreground: #C34A2C;
-    --sidebar-border: #E5E2D1;
+    --sidebar-accent: #E9E4D8;
+    --sidebar-accent-foreground: #24231F;
+    --sidebar-border: #DED9CB;
     --sidebar-ring: #C34A2C;
-    /* Brick depth: soft warm shadows instead of glass. */
-    --brick-shadow-sm: 0 10px 20px -10px rgba(195, 74, 44, 0.10);
-    --brick-shadow: 0 20px 40px -15px rgba(195, 74, 44, 0.15);
-    --brick-shadow-lg: 0 30px 60px -20px rgba(195, 74, 44, 0.25);
+    /* Learning ladder: independent from the UI accent. */
+    --status-new-bg: #F3F4F6;
+    --status-new-fg: #4B5563;
+    --status-new-line: #9CA3AF;
+    --status-1-bg: #FFEDD5;
+    --status-1-fg: #9A3412;
+    --status-1-line: #E36F1C;
+    --status-2-bg: #FEF3C7;
+    --status-2-fg: #713F12;
+    --status-2-line: #EAB308;
+    --status-3-bg: #ECFCCB;
+    --status-3-fg: #3F6212;
+    --status-3-line: #84CC16;
+    --status-known-bg: #DCFCE7;
+    --status-known-fg: #166534;
+    --status-known-line: #22C55E;
+    /* Depth: neutral overlays, one warm hero shadow. */
+    --shadow-menu: 0 8px 24px -12px rgb(36 35 31 / 0.22);
+    --shadow-dialog: 0 24px 64px -24px rgb(36 35 31 / 0.30);
+    --shadow-hero: 0 16px 40px -24px rgb(195 74 44 / 0.20);
+    /* Scrollbars: a quiet ink thumb on a transparent gutter, never the
+       platform's white trough. */
+    --scrollbar-thumb: rgb(36 35 31 / 0.22);
+    --scrollbar-thumb-hover: rgb(36 35 31 / 0.38);
+    --brick-shadow-sm: var(--shadow-menu);
+    --brick-shadow: var(--shadow-hero);
+    --brick-shadow-lg: var(--shadow-dialog);
+    --motion-fast: 120ms;
+    --motion-base: 180ms;
+    --motion-slow: 240ms;
 }
 
 .dark {
-    --background: #141412;
-    --foreground: #E5E2D1;
-    --card: #1C1C1A;
-    --card-foreground: #E5E2D1;
-    --popover: #1C1C1A;
-    --popover-foreground: #E5E2D1;
+    --background: #171815;
+    --foreground: #E8E4D8;
+    --card: #1F201C;
+    --card-foreground: #E8E4D8;
+    --popover: #23241F;
+    --popover-foreground: #E8E4D8;
     --primary: #D35A3C;
+    --primary-hover: #E06A4A;
+    /* Text-on-surface cousin (6.67:1 on --background); the #D35A3C fill
+       stays exact for buttons/marks. */
+    --primary-text: #E2866A;
     --primary-foreground: #141412;
-    --secondary: #2A2A26;
-    --secondary-foreground: #E5E2D1;
-    --muted: #2A2A26;
-    --muted-foreground: #A1A196;
-    --accent: #2A2A26;
-    --accent-foreground: #E5E2D1;
-    --destructive: oklch(0.704 0.191 22.216);
-    --border: #2A2A26;
-    --input: #2A2A26;
+    --secondary: #2A2B26;
+    --secondary-foreground: #E8E4D8;
+    --muted: #262721;
+    --muted-foreground: #A6A296;
+    --accent: #2A2B26;
+    --accent-foreground: #E8E4D8;
+    --destructive: #F97066;
+    --border: #2E302A;
+    --border-strong: #6E7264;
+    --input: #6E7264;
     --ring: #D35A3C;
     --chart-1: #D35A3C;
-    --chart-2: #E36F1C;
-    --chart-3: #84CC16;
-    --chart-4: #10B981;
-    --chart-5: #3B82F6;
-    --sidebar: #1C1C1A;
-    --sidebar-foreground: #E5E2D1;
-    --sidebar-primary: #8A8A6A;
+    --chart-2: #FB923C;
+    --chart-3: #FACC15;
+    --chart-4: #A3E635;
+    --chart-5: #4ADE80;
+    --sidebar: #1B1C18;
+    --sidebar-foreground: #E8E4D8;
+    --sidebar-primary: #D35A3C;
     --sidebar-primary-foreground: #141412;
-    --sidebar-accent: #2A2A26;
-    --sidebar-accent-foreground: #E5E2D1;
-    --sidebar-border: #2A2A26;
-    --sidebar-ring: #8A8A6A;
+    --sidebar-accent: #2A2B26;
+    --sidebar-accent-foreground: #E8E4D8;
+    --sidebar-border: #2E302A;
+    --sidebar-ring: #D35A3C;
+    --status-new-bg: #262626;
+    --status-new-fg: #D4D4D4;
+    --status-new-line: #9CA3AF;
+    --status-1-bg: #431407;
+    --status-1-fg: #FDBA74;
+    --status-1-line: #FB923C;
+    --status-2-bg: #3F3208;
+    --status-2-fg: #FDE68A;
+    --status-2-line: #FACC15;
+    --status-3-bg: #26330F;
+    --status-3-fg: #BEF264;
+    --status-3-line: #A3E635;
+    --status-known-bg: #10331F;
+    --status-known-fg: #86EFAC;
+    --status-known-line: #4ADE80;
+    --shadow-menu: 0 8px 24px -12px rgb(0 0 0 / 0.55);
+    --shadow-dialog: 0 24px 64px -24px rgb(0 0 0 / 0.65);
+    --shadow-hero: 0 16px 40px -24px rgb(211 90 60 / 0.25);
+    --scrollbar-thumb: rgb(232 228 216 / 0.24);
+    --scrollbar-thumb-hover: rgb(232 228 216 / 0.40);
+    --brick-shadow-sm: var(--shadow-menu);
+    --brick-shadow: var(--shadow-hero);
+    --brick-shadow-lg: var(--shadow-dialog);
 }
 
 @layer base {
   * {
     @apply border-border outline-ring/50;
   }
+  /* Desktop scrollbars only: touch/Android keeps the native overlay bar, so
+     the reading surface never gains a permanent gutter. Chrome/Firefox use
+     the standard properties; Safari uses the WebKit pseudo-elements. */
+  @media (hover: hover) and (pointer: fine) {
+    * {
+      scrollbar-width: thin;
+      scrollbar-color: var(--scrollbar-thumb) transparent;
+    }
+    *::-webkit-scrollbar {
+      width: 12px;
+      height: 12px;
+    }
+    *::-webkit-scrollbar-track,
+    *::-webkit-scrollbar-corner {
+      background: transparent;
+    }
+    *::-webkit-scrollbar-thumb {
+      border: 3px solid transparent;
+      border-radius: 9999px;
+      background-color: var(--scrollbar-thumb);
+      background-clip: content-box;
+    }
+    *::-webkit-scrollbar-thumb:hover {
+      background-color: var(--scrollbar-thumb-hover);
+    }
+    *::-webkit-scrollbar-thumb:active {
+      background-color: var(--scrollbar-thumb-hover);
+    }
+  }
   body {
     @apply bg-background text-foreground;
-    font-size: 17px;
-    line-height: 1.47;
+    font-size: 16px;
+    line-height: 1.5;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }
@@ -149,27 +249,27 @@
   }
   h1, h2, h3, h4, h5, h6 {
     @apply font-heading;
-    letter-spacing: -0.02em;
+    letter-spacing: -0.015em;
     font-weight: 600;
   }
   h1 {
-    font-size: 40px;
-    line-height: 1.1;
-    letter-spacing: -0.025em;
-  }
-  h2 {
-    font-size: 34px;
-    line-height: 1.2;
+    font-size: 32px;
+    line-height: 1.15;
     letter-spacing: -0.02em;
   }
-  h3 {
-    font-size: 28px;
-    line-height: 1.25;
+  h2 {
+    font-size: 26px;
+    line-height: 1.2;
     letter-spacing: -0.015em;
   }
-  h4 {
-    font-size: 21px;
+  h3 {
+    font-size: 20px;
     line-height: 1.3;
+    letter-spacing: -0.01em;
+  }
+  h4 {
+    font-size: 18px;
+    line-height: 1.35;
     letter-spacing: -0.01em;
   }
 }
@@ -177,7 +277,15 @@
 @layer utilities {
   /* Safe-area + shell geometry (unchanged — these drive real device layout). */
   .app-top-bar {
-    height: calc(4rem + var(--app-safe-top));
+    height: calc(var(--app-header-h) + var(--app-safe-top));
+    padding-top: var(--app-safe-top);
+  }
+  /* Sidebar brand block: the same shared header height + safe-area as the
+     top bar, so the two bottom hairlines sit on one y line across the seam
+     and logo/wordmark center in the same 64px band as the header controls.
+     Horizontal inset stays with the button's own px utilities. */
+  .app-sidebar-brand {
+    height: calc(var(--app-header-h) + var(--app-safe-top));
     padding-top: var(--app-safe-top);
   }
   .app-bottom-bar {
@@ -200,7 +308,7 @@
   .reader-search {
     position: fixed;
     z-index: 60;
-    top: calc(4rem + var(--app-safe-top) + 0.5rem);
+    top: calc(var(--app-header-h) + var(--app-safe-top) + 0.5rem);
     left: 0.75rem;
     right: 0.75rem;
   }
@@ -304,9 +412,12 @@
     box-shadow: var(--brick-shadow-lg);
   }
 
-  /* Apple-style hairline border, retinted to the brick hairline. */
+  /* Apple-style hairline border. Color only: width and side stay with the
+     calling utility (`border`, `border-t`, `border-r`, ...). Declaring the
+     shorthand here painted all four sides and doubled every shared seam
+     (dialog header + surface, app bar + page edge). */
   .border-hairline {
-    border: 1px solid var(--border);
+    border-color: var(--border);
   }
 
   /* Apple-style press effect */
@@ -334,6 +445,7 @@
     cursor: pointer;
     user-select: none;
     -webkit-user-select: none;
+    -webkit-touch-callout: none;
     border-bottom-width: 2px;
     border-bottom-style: solid;
     border-radius: 2px;
@@ -349,6 +461,9 @@
 
   /* Token reader: hover ring via CSS. (A React-state ring forced a full-text
      re-render on every hover — the perf killer for long pasted texts.) */
+  .token-word {
+    -webkit-touch-callout: none;
+  }
   .token-word:hover {
     box-shadow: 0 0 0 2px var(--ring), 0 0 0 4px var(--background);
   }
@@ -363,12 +478,15 @@
     border-bottom-style: dotted;
   }
 
-  /* Drag-select highlight while picking a word range to annotate as a phrase. */
+  /* Drag-select highlight while picking a word range to annotate as a phrase.
+     Non-!important on purpose: a layered !important would beat every
+     unlayered rule (white-on-cream unreadable text in light mode). The
+     unlayered [data-expression-selected] rules below carry the ink. */
   .token-selected,
   .reader-word-selected {
-    background-color: var(--primary);
-    color: #fff !important;
-    border-color: var(--primary) !important;
+    background-color: color-mix(in srgb, var(--primary) 20%, transparent);
+    color: var(--foreground);
+    border-color: var(--primary);
   }
 
   /* Copy mode selection highlight (mobile). */
@@ -397,6 +515,25 @@
   .reader-prose {
     user-select: none;
     -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+
+  /* Copy Mode (M10): native text selection instead of the custom drag
+     emulation. Applied to the reader content container while Copy Mode is
+     active (both the flat token reader and ChapterReader, scrolled and
+     paged). Descendant rules beat the word/prose `user-select: none` above
+     and the Tailwind `select-none` utility on the spans themselves, and
+     restore the native touch callout so Android selection handles and the
+     system context menu work. Copied text is the rendered prose itself, so
+     punctuation, paragraph breaks, Unicode/ZWNJ and RTL order are preserved
+     and vocabulary coloring adds no characters. */
+  .copy-mode-selectable,
+  .copy-mode-selectable .token-word,
+  .copy-mode-selectable .reader-word,
+  .copy-mode-selectable .reader-prose {
+    user-select: text !important;
+    -webkit-user-select: text !important;
+    -webkit-touch-callout: default !important;
   }
   .reader-prose p {
     margin: 0 0 1em;
@@ -462,5 +599,642 @@
     font-size: 0.8em;
     color: var(--muted-foreground);
     font-style: italic;
+    text-align: start;
+    hyphens: manual;
+    -webkit-hyphens: manual;
   }
+}
+
+/* ==========================================================================
+   Android book page — quiet full-bleed reading surface.
+   Scoped to `.android-reader` (ReadingView root) and `.android-reader-prose`
+   (flat and chapter content, including the paged multicol sheet). Web and iOS
+   never get these classes, so their reader is untouched. Unlayered on purpose:
+   these rules win over Tailwind utility classes (only the Tailwind translate utility needs an explicit override), while
+   inline geometry (font size, line height, paged padding/width/height) remains
+   authoritative.
+
+   Paged mode: do NOT add padding or width here. The sheet's padding, column
+   width and page step are measured in ChapterReader.ts; changing the box here
+   would invalidate the page count and transforms.
+   ========================================================================== */
+
+.android-reader {
+  background: var(--background);
+  color: var(--foreground);
+}
+
+/* Scrolled and flat surfaces: the page, not a card. */
+.android-reader [data-slot="reader-scroll"] {
+  padding: 0;
+  background: transparent;
+}
+
+.android-reader [data-slot="reader-content"] {
+  max-width: none;
+  margin: 0;
+  padding: 40px 24px 112px;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+@media (min-width: 375px) {
+  .android-reader [data-slot="reader-content"] {
+    padding-inline: 28px;
+  }
+}
+
+@media (min-width: 390px) {
+  .android-reader [data-slot="reader-content"] {
+    padding-top: 48px;
+  }
+}
+
+/* The paged page box (and any direct prose wrapper): remove the card chrome,
+   keep the measured size and inline padding exactly as ChapterReader sets it. */
+/* Web/PC immersive reader (same surface, desktop-safe geometry): prose
+   stays a centered book column on wide screens, and toggling the overlay
+   chrome never shifts or scales the text on web — the bars simply overlay.
+   Android keeps the rules above exactly (data-reader-platform="android"). */
+.android-reader[data-reader-platform="web"] [data-slot="reader-content"] {
+  max-width: 46rem;
+  margin-inline: auto;
+  /* Reserve the header-token height (+ safe area + gap) in the BASE web
+     layout, always — not only while the chrome is open — so the overlay bar
+     opens over this blank margin instead of covering the first line or
+     chapter heading. Hidden/open word positions stay identical (no reflow
+     on toggle). Android keeps its own padding + open-state shift above. */
+  padding-top: calc(var(--app-header-h) + var(--app-safe-top) + 1rem);
+}
+/* Paged web page: same 46rem book column as the scrolled prose. The
+   measured dims in ChapterReader are capped to 46rem (so pagination math
+   matches); this max-width is only a safeguard, never the sole cap. */
+.android-reader[data-reader-platform="web"] [data-slot="reader-page"] {
+  max-width: 46rem;
+}
+.android-reader[data-reader-platform="web"]:has([data-slot="reader-chrome-top"]) [data-slot="reader-scroll"] {
+  padding-top: 0;
+}
+.android-reader[data-reader-platform="web"]:has([data-slot="reader-chrome-top"]) [data-slot="reader-page"] {
+  transform: none;
+}
+
+.android-reader [data-slot="reader-page"],
+.android-reader div:has(> .android-reader-prose) {
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+/* The prose itself. text-align-last keeps the closing line natural; hyphens
+   only work when the element (or an ancestor) carries lang, which ReadingView
+   supplies from text.language. */
+.android-reader .android-reader-prose {
+  color: var(--foreground);
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  font-family: "Noto Serif", "Source Serif 4", "Source Serif Pro", Georgia, "Times New Roman", serif;
+  font-variant-ligatures: common-ligatures contextual;
+  line-height: 1.5; /* fallback only: inline settings.lineHeight wins */
+  text-align: justify;
+  text-justify: inter-word;
+  text-align-last: start;
+  hyphens: auto;
+  -webkit-hyphens: auto;
+  overflow-wrap: normal;
+  word-break: normal;
+  text-rendering: optimizeLegibility;
+}
+
+.android-reader .android-reader-prose p,
+.android-reader .android-reader-prose li {
+  text-align: justify;
+  text-align-last: start;
+  text-wrap: pretty;
+}
+
+/* Verse and other line-broken blocks keep their own shape: never justify or
+   hyphenate a line that ends in <br>, and never pull headings into the grid. */
+.android-reader .android-reader-prose p:has(> br),
+.android-reader .android-reader-prose .poem,
+.android-reader .android-reader-prose .verse,
+.android-reader .android-reader-prose .stanza {
+  text-align: start;
+  text-align-last: start;
+  hyphens: manual;
+  -webkit-hyphens: manual;
+}
+
+.android-reader .android-reader-prose h1,
+.android-reader .android-reader-prose h2,
+.android-reader .android-reader-prose h3,
+.android-reader .android-reader-prose h4,
+.android-reader .android-reader-prose h5,
+.android-reader .android-reader-prose h6,
+.android-reader .android-reader-prose blockquote,
+.android-reader .android-reader-prose pre,
+.android-reader .android-reader-prose table,
+.android-reader .android-reader-prose figcaption {
+  text-align: start;
+  text-align-last: start;
+  hyphens: manual;
+  -webkit-hyphens: manual;
+}
+
+.android-reader .android-reader-prose h1,
+.android-reader .android-reader-prose h2,
+.android-reader .android-reader-prose h3,
+.android-reader .android-reader-prose h4 {
+  text-wrap: balance;
+  color: var(--foreground);
+  font-family: "Noto Serif", "Source Serif 4", "Source Serif Pro", Georgia, "Times New Roman", serif;
+  font-weight: 600;
+  letter-spacing: 0;
+}
+
+/* A heading is a heading, not a vocabulary run: book markup wraps every
+   token, so strip the word marks inside headings. */
+.android-reader .android-reader-prose :is(h1, h2, h3, h4, h5, h6) .reader-word,
+.android-reader .android-reader-prose :is(h1, h2, h3, h4, h5, h6) .token-word {
+  background-color: transparent;
+  border-bottom-color: transparent;
+}
+
+.android-reader .android-reader-prose > :first-child,
+.android-reader .android-reader-prose > :first-child > :first-child {
+  margin-top: 0;
+}
+
+.android-reader .android-reader-prose blockquote {
+  border-left: 1px solid color-mix(in srgb, var(--foreground) 22%, transparent);
+  padding-left: 0.9em;
+  color: var(--muted-foreground);
+  font-style: italic;
+}
+
+.android-reader .android-reader-prose hr {
+  border: 0;
+  border-top: 1px solid color-mix(in srgb, var(--foreground) 16%, transparent);
+  margin: 2em auto;
+  width: 38%;
+}
+
+.android-reader .android-reader-prose a {
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.18em;
+  text-decoration-color: color-mix(in srgb, var(--foreground) 35%, transparent);
+}
+
+.android-reader .android-reader-prose img {
+  border-radius: 12px;
+  box-shadow: none;
+}
+
+.android-reader .android-reader-prose figcaption {
+  margin-top: 0.55em;
+  font-size: 0.78em;
+  color: var(--muted-foreground);
+  font-style: italic;
+}
+
+/* German is the demanding case: allow slightly longer compounds, but keep at
+   least three letters before and after the break. The dictionary still decides
+   where a break is legal. */
+.android-reader .android-reader-prose:lang(de) {
+  hyphenate-limit-chars: 7 3 3;
+}
+
+.android-reader .android-reader-prose:lang(en),
+.android-reader .android-reader-prose:lang(ru) {
+  hyphenate-limit-chars: 6 3 3;
+}
+
+/* --- Vocabulary marks -----------------------------------------------------
+   Saturated rounded fills mirroring statusColorsReading (src/lib/status.ts)
+   — the original reader states, dark-adapted to solid fills:
+   - learning stages: solid fill + contrast-checked dark text + a darker
+     2px bottom edge, so status is never carried by hue alone;
+   - New: neutral gray fill + dotted edge; Known: softer green fill that
+     recedes next to the learning solids; Ignore: no mark.
+   Selectors key on the bg utility classes statusColorsReading emits;
+   these unlayered rules win over the utilities on the reader surfaces. */
+
+.android-reader .reader-word,
+.android-reader .token-word {
+  color: inherit;
+  background-color: transparent;
+  border-bottom-width: 1px;
+  border-bottom-style: solid;
+  border-bottom-color: rgba(124, 143, 160, 0.42);
+  border-radius: 4px;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+  box-shadow: none;
+  padding-inline: 0;
+  text-decoration: none;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.android-reader .reader-word:hover,
+.android-reader .token-word:hover {
+  box-shadow: 0 0 0 2px var(--ring);
+}
+
+/* New: gray fill (utility is 70% alpha) + dotted neutral edge. */
+.android-reader .reader-word[class*="bg-gray-100/70"],
+.android-reader .token-word[class*="bg-gray-100/70"] {
+  border-bottom-width: 2px;
+  border-bottom-style: dotted;
+  border-bottom-color: #9CA3AF;
+  background-color: #E5E7EB;
+}
+.dark .android-reader .reader-word[class*="bg-gray-100/70"],
+.dark .android-reader .token-word[class*="bg-gray-100/70"] {
+  background-color: #374151;
+}
+
+/* Familiar: solid orange, ink text, darker orange edge (both modes). */
+.android-reader .reader-word[class*="bg-[#E36F1C]"],
+.android-reader .token-word[class*="bg-[#E36F1C]"] {
+  border-bottom-width: 2px;
+  border-bottom-style: solid;
+  border-bottom-color: #B45309;
+  background-color: #E36F1C;
+  color: #141412;
+}
+
+/* Learning: solid yellow in both modes (dark utility is yellow-500). */
+.android-reader .reader-word[class*="bg-yellow-400"],
+.android-reader .token-word[class*="bg-yellow-400"] {
+  border-bottom-width: 2px;
+  border-bottom-style: solid;
+  border-bottom-color: #EAB308;
+  background-color: #FACC15;
+  color: #422006;
+}
+.dark .android-reader .reader-word[class*="bg-yellow-400"],
+.dark .android-reader .token-word[class*="bg-yellow-400"] {
+  background-color: #EAB308;
+}
+
+/* Solid: solid lime in both modes (dark utility is lime-500). */
+.android-reader .reader-word[class*="bg-lime-400"],
+.android-reader .token-word[class*="bg-lime-400"] {
+  border-bottom-width: 2px;
+  border-bottom-style: solid;
+  border-bottom-color: #65A30D;
+  background-color: #A3E635;
+  color: #1A2E05;
+}
+.dark .android-reader .reader-word[class*="bg-lime-400"],
+.dark .android-reader .token-word[class*="bg-lime-400"] {
+  background-color: #84CC16;
+}
+
+/* Known: soft green fill, 1px green edge — visible but receding. */
+.android-reader .reader-word[class*="bg-green-200"],
+.android-reader .token-word[class*="bg-green-200"] {
+  border-bottom-width: 1px;
+  border-bottom-style: solid;
+  border-bottom-color: #22C55E;
+  background-color: #BBF7D0;
+  color: #14532D;
+}
+.dark .android-reader .reader-word[class*="bg-green-200"],
+.dark .android-reader .token-word[class*="bg-green-200"] {
+  background-color: #166534;
+  color: #BBF7D0;
+}
+
+/* Ignore: no mark at all. */
+.android-reader .reader-word[class*="border-transparent"],
+.android-reader .token-word[class*="border-transparent"] {
+  border-bottom-color: transparent;
+  background-color: transparent;
+}
+
+.android-reader .reader-word-phrase,
+.android-reader .token-phrase {
+  border-bottom-style: dotted;
+  border-bottom-width: 1px;
+}
+
+/* Selection and search stay warm but quiet; never white-on-orange blocks.
+   The (0,4,0) android selectors cleanly beat the (0,3,0) status/ignore
+   rules above (border-transparent, bg-yellow-400, …). */
+.android-reader .token-word.token-selected[data-expression-selected="true"],
+.android-reader .reader-word.reader-word-selected[data-expression-selected="true"],
+.token-selected[data-expression-selected="true"],
+.reader-word-selected[data-expression-selected="true"] {
+  background-color: rgba(211, 90, 60, 0.22);
+  background-color: color-mix(in srgb, var(--primary) 22%, transparent);
+  color: var(--foreground);
+  border-bottom: 2px solid var(--primary);
+  border-radius: 3px;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+
+.android-reader .reader-word-copy-selected,
+.android-reader .token-copy-selected {
+  background-color: rgba(211, 90, 60, 0.16);
+  border-bottom-color: rgba(211, 90, 60, 0.7);
+}
+
+.android-reader .search-hit {
+  background-color: rgba(211, 90, 60, 0.13);
+  border-radius: 0;
+  box-shadow: inset 0 -1px rgba(211, 90, 60, 0.45);
+}
+
+.android-reader .search-hit-active {
+  background-color: rgba(211, 90, 60, 0.22);
+  box-shadow: 0 0 0 1px rgba(211, 90, 60, 0.55);
+}
+
+/* --- Chrome ---------------------------------------------------------------
+   One quiet toolbar over the page. The chapter header is hidden by the
+   Android shell (Tizbin); these rules only keep the remaining chrome calm. */
+
+.android-reader .app-top-bar {
+  background: var(--background);
+  border-bottom-color: transparent;
+}
+
+.android-reader .app-top-bar h3 {
+  font-family: "Noto Serif", "Source Serif 4", Georgia, "Times New Roman", serif;
+  font-weight: 500;
+  letter-spacing: 0;
+  color: color-mix(in srgb, var(--foreground) 88%, transparent);
+}
+
+.android-reader [data-slot="reader-chrome-top"],
+.android-reader [data-slot="reader-chrome-bottom"] {
+  transition: opacity 180ms ease, transform 180ms ease;
+}
+
+.android-reader[data-chrome="hidden"] [data-slot="reader-chrome-top"],
+.android-reader[data-chrome="hidden"] [data-slot="reader-chrome-bottom"] {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.android-reader[data-chrome="hidden"] [data-slot="reader-chrome-top"] {
+  transform: translateY(-6px);
+}
+
+.android-reader [data-slot="reader-position"] {
+  left: 0;
+  right: 0;
+  width: 100%;
+  transform: none;
+  translate: 0 0 !important;
+  bottom: 0;
+  text-align: center;
+  font-family: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, monospace;
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: color-mix(in srgb, var(--foreground) 42%, transparent);
+  /* No scrim: the page's own bottom margin is the quiet strip. A full-width
+     fade here washed out the last line of the page. */
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  padding: 2px 0 calc(6px + var(--app-safe-bottom));
+}
+
+.android-reader [data-slot="reader-chrome-bottom"] {
+  left: 0;
+  right: 0;
+  width: 100%;
+  transform: none;
+  translate: 0 0 !important;
+  bottom: 0;
+  /* Opaque while controls are up: the page text must never read through
+     the bar. Hiding the chrome brings the full page back. */
+  background: var(--background);
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  padding: 8px 16px calc(6px + var(--app-safe-bottom));
+}
+
+.android-reader [data-slot="reader-chrome-bottom"] .reader-bottom-safe,
+.android-reader .reader-bottom-safe {
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.android-reader [data-slot="reader-chrome-bottom"] button {
+  min-width: 44px;
+  min-height: 44px;
+  color: color-mix(in srgb, var(--foreground) 72%, transparent);
+}
+
+.android-reader [data-slot="reader-chrome-bottom"] input[type="range"] {
+  accent-color: color-mix(in srgb, var(--foreground) 55%, var(--background));
+  height: 2px;
+}
+
+.android-reader [data-slot="reader-chrome-bottom"] [data-slot="slider-track"] {
+  height: 2px;
+  background: color-mix(in srgb, var(--foreground) 14%, transparent);
+}
+
+.android-reader [data-slot="reader-chrome-bottom"] [data-slot="slider-range"] {
+  background: color-mix(in srgb, var(--foreground) 52%, transparent);
+}
+
+.android-reader [data-slot="reader-chrome-bottom"] [data-slot="slider-thumb"] {
+  width: 10px;
+  height: 10px;
+  border: 1px solid color-mix(in srgb, var(--foreground) 45%, transparent);
+  background: var(--background);
+  box-shadow: none;
+}
+
+.android-reader [data-slot="reader-chrome-bottom"] [data-slot="slider-thumb"]::after {
+  inset: -17px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .android-reader [data-slot="reader-chrome-top"],
+  .android-reader [data-slot="reader-chrome-bottom"] {
+    transition: none;
+  }
+
+  .android-reader [data-chrome="hidden"] [data-slot="reader-chrome-top"] {
+    transform: none;
+  }
+}
+
+/* When the chrome is up, move the page out from under the top bar instead of
+   letting the first line sit behind it. Paged mode translates the measured
+   box (no reflow, no pagination change); scrolled mode pads only the scroll
+   surface, so the text keeps its line breaks. The bottom bar is opaque, so
+   the last lines are covered while controls are up, then reappear on tap. */
+.android-reader:has([data-slot="reader-chrome-top"]) [data-slot="reader-page"] {
+  /* Make room for both bars without re-paginating: move the measured page
+     below the top bar and shrink it just enough to sit above the bottom bar.
+     The inline width/height stay untouched, so page count and page turns are
+     unaffected; hiding the chrome returns the page to full size. */
+  transform: translateY(calc(var(--app-header-h) + var(--app-safe-top))) scale(0.84);
+  transform-origin: top center;
+  transition: transform 180ms ease;
+}
+
+.android-reader:has([data-slot="reader-chrome-top"]) [data-slot="reader-scroll"] {
+  padding-top: calc(var(--app-header-h) + var(--app-safe-top));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .android-reader:has([data-slot="reader-chrome-top"]) [data-slot="reader-page"] {
+    transition: none;
+  }
+}
+
+/* RU bottom-tab labels at 345px: "Библиотека"/"Статистика" were wider than
+   their 61.4px buttons. This is the App nav, outside the reader scope, but it
+   is the still-open RU collision from the design review; a 10px label at the
+   narrowest phones keeps full words and full aria-labels. */
+@media (max-width: 359px) {
+  /* RU labels at 320: "Библиотека" and "Повторение" measure 59px. Reclaim
+     2px per item by trimming the grid padding instead of shrinking the label
+     below 10px. The 4px outer inset is applied only below 340px, so 345px
+     keeps the 8px gutter from the shell spec. */
+  .app-bottom-bar[data-native-android="true"] button {
+    font-size: 10px;
+    padding-inline: 0;
+  }
+
+  .app-bottom-bar[data-native-android="true"] .grid {
+    gap: 0;
+    padding: 3px;
+  }
+}
+
+/* Narrow phones (320 to 359): Russian dock labels ("Библиотека",
+   "Повторение", "Статистика") are wider than their fifth of the bar at 11px.
+   Scale the label with the viewport instead of clipping it or overflowing the
+   button: scrollWidth must stay <= clientWidth for every destination. */
+@media (max-width: 359px) {
+  .app-bottom-bar .grid {
+    gap: 0;
+    padding: 3px;
+  }
+
+  .app-bottom-bar button {
+    font-size: clamp(9.5px, 3.05vw, 11px);
+    padding-inline: 0;
+  }
+}
+
+/* At 320 only, trim the outer inset to 4px as well so all five RU labels pass
+   with their 10px labels. 345px keeps the 0.5rem inset required by §8.3. */
+@media (max-width: 339px) {
+  .app-bottom-bar,
+  .app-bottom-bar[data-native-android="true"] {
+    left: 4px;
+    right: 4px;
+  }
+}
+
+/* Search opened from the Android bottom chrome lives inside the fixed bar.
+   Keep it in that bar's flow: the bar is a fixed element, and its translate
+   creates a containing block, so a `fixed` child was measured from the bar
+   (top 72 + bar top = offscreen below the viewport). Static keeps the panel
+   inside the bar with no positioning trick and no transformed-parent
+   dependency; the bar simply grows to hold the field, arrows and Close.
+   The top-toolbar search is not inside this slot, so it is unchanged. */
+.android-reader [data-slot="reader-chrome-bottom"] .reader-search {
+  position: static;
+  width: auto;
+}
+
+/* Search actions are thumb targets too: the compact 32px icon buttons are
+   too small on the phone. 40px keeps the panel one row at 345 without
+   crowding the query field. */
+.android-reader .reader-search button {
+  min-width: 40px;
+  min-height: 40px;
+}
+
+/* The match count is a ratio ("1 / 73"), not RTL prose: without isolation
+   the bidi algorithm renders it as "73 / 1" in Persian and Arabic books. */
+.android-reader .reader-search span.tabular-nums {
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+
+/* Top-bar icons are thumb targets too; 40px fits the 64px bar at 345 and
+   keeps the title readable. Back is already 44px. */
+.android-reader [data-slot="reader-chrome-top"] button {
+  min-width: 40px;
+  min-height: 40px;
+}
+
+/* Flat reader: the open search panel sits below the top bar and used to cover
+   the first line of the page. Reserve its height while it is open so the top
+   line stays readable. */
+.android-reader:has([data-slot="reader-chrome-top"] .reader-search) [data-slot="reader-scroll"] {
+  padding-top: calc(var(--app-header-h) + var(--app-safe-top) + var(--app-header-h));
+}
+
+/* Global reduced-motion floor. Component-level rules still win when they need
+   a specific alternate (for example the reader chrome snap). */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Touch floor for shared buttons. Screens keep their visual size; the hit area
+   grows to 44px on coarse pointers only, so desktop tables stay dense. */
+@media (pointer: coarse) {
+  [data-slot="button"] {
+    min-height: 44px;
+  }
+  [data-slot="button"][data-size^="icon"] {
+    min-width: 44px;
+  }
+}
+
+/* BRK-01 reading selection (UX §1.5): a quiet wash, never white-on-orange.
+   Shares the token-selected / reader-word-selected classes and adds
+   data-expression-selected; status colors return when the selection clears. */
+.android-reader .token-word.token-selected[data-expression-selected="true"],
+.android-reader .reader-word.reader-word-selected[data-expression-selected="true"],
+.token-selected[data-expression-selected="true"],
+.reader-word-selected[data-expression-selected="true"] {
+  background-color: rgba(211, 90, 60, 0.22);
+  background-color: color-mix(in srgb, var(--primary) 22%, transparent);
+  color: var(--foreground);
+  border-bottom: 2px solid var(--primary);
+  border-radius: 3px;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+.dark .android-reader .token-word.token-selected[data-expression-selected="true"],
+.dark .android-reader .reader-word.reader-word-selected[data-expression-selected="true"],
+.dark .token-selected[data-expression-selected="true"],
+.dark .reader-word-selected[data-expression-selected="true"] {
+  background-color: color-mix(in srgb, var(--primary) 28%, transparent);
+  color: var(--foreground);
+  border-bottom-color: var(--primary-text);
 }

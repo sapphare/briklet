@@ -4,7 +4,7 @@ import { useApp } from '../context/AppContext';
 import { useToast } from '../App';
 import { AppState, LanguageConfig, WordAnnotation, UiLocale } from '../types';
 import { SUPPORTED_UI_LOCALES, isSupportedLocale } from '../i18n';
-import { downloadBackup } from '../lib/backup';
+import { applyImportAiConsent, exportBackup, isValidBackupState, sanitizeImportedGamification, sanitizeImportedReadingProgress, sanitizeImportedTexts, sanitizeImportedVocabulary } from '../lib/backup';
 import { createDefaultGamification, getLocalDateString, getWeekStart, GOAL_TYPES, STREAK_ACTIONS } from '../lib/gamification';
 import { changeDataFolder, chooseDataFolder, getStorageInfo, getSyncStatus, revealInFinder, StorageInfo, SyncStatus } from '../lib/storage';
 import { deriveLanguageId } from '../lib/languages';
@@ -13,6 +13,7 @@ import PageHeader from '../components/PageHeader';
 import PageLayout from '../components/PageLayout';
 import { useTheme } from '../components/ThemeProvider';
 import { Label } from '../components/ui/label';
+import { Slider } from '../components/ui/slider';
 import { Switch } from '../components/ui/switch';
 import { Button } from '../components/ui/button';
 import { Input } from '../components/ui/input';
@@ -48,7 +49,6 @@ import {
   Folder,
   Globe,
   MoreHorizontal,
-  Check,
   Database,
   Cloud,
   ChevronDown,
@@ -60,10 +60,10 @@ import {
   Bell,
   RotateCcw,
   Sparkles,
+  ImagePlus,
 } from 'lucide-react';
-import { 
-  Dialog, 
-  DialogClose, 
+import {
+  Dialog,
   DialogContent, 
   DialogDescription, 
   DialogFooter, 
@@ -72,10 +72,20 @@ import {
   DialogTrigger 
 } from '../components/ui/dialog';
 import { cn } from '../lib/utils';
-import { aiKeyFormatError, deleteAiKey, getAiKey, setAiKey } from '../lib/ai/secureKey';
+import { aiKeyFormatError, aiKeyVersion, deleteAiKey, getAiKey, getAiKeyPresence, setAiKey } from '../lib/ai/secureKey';
 import { resolveTranslationTarget } from '../lib/ai/translation';
 import { checkOpenRouterModel, verifyKey } from '../lib/ai/aiClient';
+import { cachedProbe, recordAiKeyCheck, subscribeAiReadiness } from '../lib/ai/readiness';
+import {
+  AtmosphereImageError,
+  ACCEPTED_CUSTOM_IMAGE_TYPES,
+  mostRecentOpenedLanguage,
+  normalizeAtmosphereSettings,
+  processCustomAtmosphereImage,
+  resolveAtmosphere,
+} from '../lib/atmosphere';
 import { chatText } from '../locales/chat';
+import UserGuide from '../components/UserGuide';
 
 /** Endonyms for the shipped UI locales — each option is shown in its own
     language, so a user who doesn't read the current UI can still find theirs. */
@@ -299,7 +309,7 @@ function GamificationSettingsPanel() {
       <div className="px-4 py-4 sm:px-5">
         <Dialog open={showResetConfirm} onOpenChange={setShowResetConfirm}>
           <DialogTrigger asChild>
-            <Button variant="outline" className="w-full gap-2 border-destructive/30 text-destructive hover:bg-destructive/10 sm:w-auto">
+            <Button variant="outline" className="min-h-11 w-full gap-2 border-destructive/30 text-destructive hover:bg-destructive/10 sm:w-auto">
               <RotateCcw className="h-4 w-4" />
               {t('settings.gamification.resetData')}
             </Button>
@@ -331,6 +341,225 @@ function GamificationSettingsPanel() {
   );
 }
 
+/** Reading Atmosphere controls: homepage background mode, preview, custom
+    upload (bounded + reencoded locally), and intensity/darkness sliders.
+    Invalid or oversized uploads never touch the stored image — the previous
+    background stays exactly as it was and an error toast explains why. */
+function AtmosphereSettingsPanel() {
+  const { settings, updateSettings, languages, homeLanguage, texts, readingProgress, flushNow } = useApp();
+  const { addToast } = useToast();
+  const { t } = useTranslation();
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [uploadBusy, setUploadBusy] = useState(false);
+
+  const atmosphere = normalizeAtmosphereSettings(settings.atmosphere);
+  const setAtmosphere = (patch: Partial<typeof atmosphere>) =>
+    updateSettings({ atmosphere: { ...atmosphere, ...patch } });
+
+  const effectiveHome = homeLanguage && languages.some(l => l.id === homeLanguage)
+    ? homeLanguage
+    : languages[0]?.id;
+  // Preview resolves exactly like Home: most recently opened text (completed
+  // included, no coverage math), then home language, then neutral.
+  const recentLanguage = mostRecentOpenedLanguage(texts, readingProgress);
+  const resolved = resolveAtmosphere(settings, recentLanguage, effectiveHome);
+  const modeOptions = [
+    { value: 'match' as const, label: t('settings.atmosphereMatch') },
+    { value: 'custom' as const, label: t('settings.atmosphereCustom') },
+    { value: 'neutral' as const, label: t('settings.atmosphereNeutral') },
+    { value: 'minimal' as const, label: t('settings.atmosphereMinimal') },
+  ];
+
+  const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || uploadBusy) return;
+    setUploadBusy(true);
+    try {
+      const dataUrl = await processCustomAtmosphereImage(file);
+      // Storage headroom check before replacing anything: the bounded output
+      // is small, so this only fires when the origin is nearly full.
+      try {
+        const estimate = await navigator.storage?.estimate?.();
+        if (estimate?.quota && estimate.usage !== undefined
+          && estimate.quota - estimate.usage < dataUrl.length * 2) {
+          addToast(t('settings.atmosphereErrorStorage'), 'error');
+          return;
+        }
+      } catch { /* estimate unavailable — the bounded size proceeds */ }
+      setAtmosphere({ mode: 'custom', customImage: dataUrl });
+      await flushNow();
+      addToast(t('toasts.atmosphereUpdated'));
+    } catch (err) {
+      const code = err instanceof AtmosphereImageError ? err.code : 'decode';
+      const key = code === 'type'
+        ? 'settings.atmosphereErrorType'
+        : code === 'size' || code === 'dimensions' || code === 'too-large'
+          ? 'settings.atmosphereErrorSize'
+          : 'settings.atmosphereErrorInvalid';
+      addToast(t(key), 'error');
+    } finally {
+      setUploadBusy(false);
+    }
+  };
+
+  const handleRemove = () => {
+    setAtmosphere({ mode: 'match', customImage: null });
+    addToast(t('toasts.atmosphereRemoved'));
+  };
+
+  return (
+    <div className="mt-4 space-y-4 rounded-2xl border border-hairline bg-card px-4 py-4 sm:px-5">
+      <div className="space-y-0.5">
+        <Label className="text-sm font-medium">{t('settings.atmosphereTitle')}</Label>
+        <p className="text-xs text-muted-foreground">{t('settings.atmosphereDesc')}</p>
+      </div>
+
+      <div
+        role="radiogroup"
+        aria-label={t('settings.atmosphereMode')}
+        className="grid grid-cols-2 gap-2 sm:grid-cols-4"
+      >
+        {modeOptions.map(option => {
+          const active = atmosphere.mode === option.value;
+          return (
+            <button
+              key={option.value}
+              type="button"
+              role="radio"
+              aria-checked={active}
+              data-testid={`atmosphere-mode-${option.value}`}
+              onClick={() => setAtmosphere({ mode: option.value })}
+              className={cn(
+                'inline-flex min-h-11 items-center justify-center rounded-[10px] border px-2.5 py-2 text-center text-xs font-medium leading-snug transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:text-sm',
+                active
+                  ? 'border-primary/40 bg-primary/10 text-foreground'
+                  : 'border-hairline bg-muted/30 text-muted-foreground hover:text-foreground',
+              )}
+            >
+              {option.label}
+            </button>
+          );
+        })}
+      </div>
+
+      <div className="relative h-36 overflow-hidden rounded-xl border border-hairline bg-muted/40 sm:h-44">
+        {atmosphere.mode === 'custom' && !atmosphere.customImage ? (
+          <div className="flex h-full items-center justify-center px-4 text-center text-sm text-muted-foreground">
+            {t('settings.atmosphereNoCustom')}
+          </div>
+        ) : resolved.src ? (
+          <>
+            <img
+              src={resolved.src}
+              data-slot="atmosphere-preview-image"
+              alt={t('settings.atmospherePreview')}
+              className="absolute inset-0 h-full w-full object-cover"
+              style={{ opacity: resolved.intensity / 100 }}
+            />
+            <div
+              data-slot="atmosphere-preview-scrim"
+              className="absolute inset-0 bg-black"
+              style={{ opacity: resolved.darkness / 100 }}
+              aria-hidden="true"
+            />
+          </>
+        ) : (
+          <div className="flex h-full items-center justify-center px-4 text-center text-sm text-muted-foreground">
+            {t('settings.atmosphereMinimal')}
+          </div>
+        )}
+      </div>
+
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept={ACCEPTED_CUSTOM_IMAGE_TYPES.join(',')}
+          className="sr-only"
+          aria-label={t('settings.atmosphereUpload')}
+          onChange={handleUpload}
+        />
+        <Button
+          type="button"
+          variant="outline"
+          className="h-11 w-full gap-2 sm:w-auto"
+          data-testid="atmosphere-upload"
+          disabled={uploadBusy}
+          onClick={() => fileInputRef.current?.click()}
+        >
+          <ImagePlus className="h-4 w-4" aria-hidden="true" />
+          {atmosphere.customImage ? t('settings.atmosphereReplace') : t('settings.atmosphereUpload')}
+        </Button>
+        {atmosphere.customImage && (
+          <Button
+            type="button"
+            variant="ghost"
+            className="h-11 w-full gap-2 text-destructive hover:bg-destructive/10 sm:w-auto"
+            data-testid="atmosphere-remove"
+            onClick={handleRemove}
+          >
+            <Trash2 className="h-4 w-4" aria-hidden="true" />
+            {t('settings.atmosphereRemove')}
+          </Button>
+        )}
+      </div>
+      <p className="text-xs text-muted-foreground">{t('settings.atmosphereCustomHint')}</p>
+
+      <div className="grid gap-4 sm:grid-cols-2">
+        <div className="space-y-2" data-testid="atmosphere-intensity">
+          <div className="flex items-center justify-between">
+            <Label className="text-sm font-medium">{t('settings.atmosphereIntensity')}</Label>
+            <span className="text-sm text-muted-foreground">{atmosphere.intensity}%</span>
+          </div>
+          <Slider
+            value={[atmosphere.intensity]}
+            min={0}
+            max={100}
+            step={1}
+            aria-label={t('settings.atmosphereIntensity')}
+            onValueChange={(val) => {
+              // Base UI reports pointer drags as a bare number and
+              // keyboard/input changes as an array; accept both.
+              const v = Array.isArray(val) ? val[0] : val;
+              if (typeof v === 'number') setAtmosphere({ intensity: v });
+            }}
+          />
+        </div>
+        <div className="space-y-2" data-testid="atmosphere-darkness">
+          <div className="flex items-center justify-between">
+            <Label className="text-sm font-medium">{t('settings.atmosphereDarkness')}</Label>
+            <span className="text-sm text-muted-foreground">{atmosphere.darkness}%</span>
+          </div>
+          <Slider
+            value={[atmosphere.darkness]}
+            min={0}
+            max={100}
+            step={1}
+            aria-label={t('settings.atmosphereDarkness')}
+            onValueChange={(val) => {
+              const v = Array.isArray(val) ? val[0] : val;
+              if (typeof v === 'number') setAtmosphere({ darkness: v });
+            }}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** P2-1: derive the Settings key-status check from the shared readiness
+    probe so a verdict reported by any other surface (e.g. a 401 from
+    Brikky chat) is reflected here live. A recorded request failure for the
+    credential/network outranks a cached key check; credits/model/rate
+    failures say nothing about the key itself and fall through to it. */
+function statusCheckFromProbe(probe: ReturnType<typeof cachedProbe>): string | null {
+  if (probe.lastError === 'unauthorized' || probe.lastError === 'forbidden' || probe.lastError === 'offline' || probe.lastError === 'timeout') {
+    return probe.lastError;
+  }
+  return probe.check ? (probe.check.ok ? 'ok' : (probe.check.code ?? 'unavailable')) : null;
+}
+
 export default function SettingsView() {
   const { 
     settings, 
@@ -342,8 +571,8 @@ export default function SettingsView() {
     texts,
     vocabulary,
     gamification,
+    readingProgress,
     homeLanguage,
-    setHomeLanguage,
     // UI-only screen filters: a backup carries no view state, so importing
     // keeps whatever the user has on screen (an unknown language is coerced
     // back to 'all' by the views).
@@ -368,10 +597,12 @@ export default function SettingsView() {
   const [modelIssue, setModelIssue] = useState<{ suggestion?: { id: string; name: string } } | null>(null);
   // Picker by default for OpenRouter; manual id entry stays an explicit fallback.
   const [manualModel, setManualModel] = useState(false);
-  // One automatic check per provider per session — opening Settings should
-  // tell the user whether the saved key actually works, without re-testing on
-  // every render or provider flip.
-  const aiAutoCheckedRef = useRef<Set<string>>(new Set());
+  const [exportingBackup, setExportingBackup] = useState(false);
+  const exportingBackupRef = useRef(false);
+  const importingBackupRef = useRef(false);
+  const [clearDialogOpen, setClearDialogOpen] = useState(false);
+  const [clearingData, setClearingData] = useState(false);
+  const clearingDataRef = useRef(false);
   // A provider/model switch or a newer manual check invalidates older async
   // results so they cannot overwrite the current Settings state.
   const aiKeyCheckGenerationRef = useRef(0);
@@ -380,65 +611,105 @@ export default function SettingsView() {
 
   const runKeyCheck = async (provider: string, key: string, generation: number) => {
     const aiConfig = settings.ai;
+    // Captured before the network: recordAiKeyCheck refuses the verdict if the
+    // key is replaced or removed while this check is in flight (§F6).
+    const keyGeneration = aiKeyVersion(aiConfig.provider);
     const isCurrent = () => generation === aiKeyCheckGenerationRef.current
       && provider === aiConfig.provider;
     if (!isCurrent()) return false;
     setAiKeyBusy(true);
-    const result = await verifyKey(aiConfig, key);
-    if (!isCurrent()) return false;
-    let modelOk = true;
-    if (result.ok && aiConfig.provider === 'openrouter') {
-      const model = await checkOpenRouterModel(aiConfig.openRouterModel);
+    try {
+      const result = await verifyKey(aiConfig, key);
       if (!isCurrent()) return false;
-      if (model.status === 'missing') {
-        modelOk = false;
-        setModelIssue({ suggestion: model.suggestion });
-      } else {
-        setModelIssue(null);
+      // Refusing a stale verdict also means refusing its UI: no status flip,
+      // no toast, no model issue for a key the user no longer has.
+      if (!recordAiKeyCheck(aiConfig, result, Date.now(), keyGeneration)) return false;
+      let modelOk = true;
+      if (result.ok && aiConfig.provider === 'openrouter') {
+        const model = await checkOpenRouterModel(aiConfig.openRouterModel);
+        if (!isCurrent()) return false;
+        if (model.status === 'missing') {
+          modelOk = false;
+          setModelIssue({ suggestion: model.suggestion });
+        } else {
+          setModelIssue(null);
+        }
       }
+      if (result.ok) {
+        setAiKeyStatus({ provider, stored: true, check: 'ok' });
+        // §7: credential verification is NOT an enable action. The user's AI
+        // preference is only ever changed by the switch itself.
+        if (modelOk) addToast(chatText(settings.uiLocale, 'keyVerified'));
+        else addToast(chatText(settings.uiLocale, 'modelInvalid'), 'error');
+        return modelOk;
+      }
+      setAiKeyStatus({ provider, stored: true, check: result.code ?? 'unavailable' });
+      const toastKey = result.code === 'unauthorized'
+        ? 'keyRejected'
+        : result.code === 'forbidden'
+          ? 'keyForbidden'
+          : result.code === 'offline' || result.code === 'timeout'
+            ? 'keyNetwork'
+            : 'keyCheckFailed';
+      addToast(chatText(settings.uiLocale, toastKey), 'error');
+      return false;
+    } finally {
+      // Every path settles, including an early return after a provider switch:
+      // a stuck "Checking…" disables Save/Test/Remove until reload.
+      setAiKeyBusy(false);
     }
-    setAiKeyBusy(false);
-    if (result.ok) {
-      setAiKeyStatus({ provider, stored: true, check: 'ok' });
-      if (!settings.ai.enabled) updateSettings({ ai: { ...currentAiSettingsRef.current, enabled: true } });
-      if (modelOk) addToast(chatText(settings.uiLocale, 'keyVerified'));
-      else addToast(chatText(settings.uiLocale, 'modelInvalid'), 'error');
-      return modelOk;
-    }
-    setAiKeyStatus({ provider, stored: true, check: result.code ?? 'unavailable' });
-    const toastKey = result.code === 'unauthorized'
-      ? 'keyRejected'
-      : result.code === 'forbidden'
-        ? 'keyForbidden'
-        : result.code === 'offline' || result.code === 'timeout'
-          ? 'keyNetwork'
-          : 'keyCheckFailed';
-    addToast(chatText(settings.uiLocale, toastKey), 'error');
-    return false;
   };
 
   useEffect(() => {
     let active = true;
     const provider = settings.ai.provider;
-    const generation = ++aiKeyCheckGenerationRef.current;
+    // A provider/model switch invalidates any in-flight verdict.
+    ++aiKeyCheckGenerationRef.current;
     setAiKeyBusy(false);
-    void getAiKey(provider).then(key => {
+    // §7/§12: opening Settings must not verify silently and must not touch the
+    // AI preference. This only reads local storage; an explicit "Test key"
+    // (or saving a new key) runs the provider check. Presence comes from
+    // `getAiKeyPresence` (generation-cached) and the check verdict from the
+    // shared readiness probe, so a status another surface already recorded
+    // this session shows here instead of a fresh "not yet validated".
+    void getAiKeyPresence(provider).then(stored => {
       if (!active) return;
-      setAiKeyStatus({ provider, stored: !!key, check: null });
-      if (key && !aiAutoCheckedRef.current.has(provider)) {
-        aiAutoCheckedRef.current.add(provider);
-        void runKeyCheck(provider, key, generation);
-      }
+      setAiKeyStatus({ provider, stored, check: statusCheckFromProbe(cachedProbe(currentAiSettingsRef.current)) });
     }).catch(() => { if (active) setAiKeyStatus({ provider, stored: false, check: null }); });
     return () => { active = false; aiKeyCheckGenerationRef.current++; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [settings.ai.provider, settings.ai.openRouterModel]);
+  }, [settings.ai.provider, settings.ai.openRouterModel, settings.ai.anthropicModel]);
+
+  // P2-1 live sync: while Settings is mounted behind another surface (e.g.
+  // Brikky opened from the shell), a readiness change recorded elsewhere —
+  // a chat 401, a success clearing the error, a key save/removal broadcast
+  // — re-derives this panel's key status from the shared probe. Presence
+  // MUST come from `getAiKeyPresence`, not `getAiKey`: presence is
+  // generation-cached and maintained by markWritten/markDeleted, whereas a
+  // raw key read can disagree after a removal (bridge mocks aside, the
+  // cached answer is the one readiness itself derived from).
+  useEffect(() => {
+    let active = true;
+    const unsubscribe = subscribeAiReadiness(() => {
+      if (!active) return;
+      const provider = currentAiSettingsRef.current.provider;
+      void getAiKeyPresence(provider).then(stored => {
+        if (!active) return;
+        const current = currentAiSettingsRef.current;
+        if (current.provider !== provider) return;
+        setAiKeyStatus({ provider, stored, check: statusCheckFromProbe(cachedProbe(current)) });
+      }).catch(() => {
+        if (active) setAiKeyStatus({ provider, stored: false, check: null });
+      });
+    });
+    return () => { active = false; unsubscribe(); };
+  }, []);
   const aiKeyStored = !!aiKeyStatus && aiKeyStatus.provider === settings.ai.provider && aiKeyStatus.stored;
 
   const aiKeyStatusText = (): string => {
     if (!aiKeyStored) return chatText(settings.uiLocale, 'keyMissing');
     switch (aiKeyStatus?.check) {
-      case 'ok': return chatText(settings.uiLocale, 'keyValid');
+      case 'ok': return chatText(settings.uiLocale, settings.ai.enabled ? 'keyValid' : 'keyValidAiOff');
       case 'unauthorized': return chatText(settings.uiLocale, 'keyInvalid');
       case 'forbidden': return chatText(settings.uiLocale, 'keyForbiddenStatus');
       case 'offline':
@@ -487,9 +758,25 @@ export default function SettingsView() {
 
   const handleRemoveAiKey = async () => {
     const provider = settings.ai.provider;
-    await deleteAiKey(provider);
-    setAiKeyStatus({ provider, stored: false, check: null });
-    addToast(chatText(settings.uiLocale, 'keyRemoved'));
+    // A check already running must not report on the key being removed.
+    const generation = ++aiKeyCheckGenerationRef.current;
+    setAiKeyBusy(true);
+    try {
+      await deleteAiKey(provider);
+      if (generation !== aiKeyCheckGenerationRef.current) return;
+      setAiKeyStatus({ provider, stored: false, check: null });
+      setModelIssue(null);
+      addToast(chatText(settings.uiLocale, 'keyRemoved'));
+    } catch {
+      if (generation === aiKeyCheckGenerationRef.current) {
+        // The removal failed, so the key is still stored. Say that instead of
+        // showing "No key stored" for a key that still exists (§F7 UI path).
+        setAiKeyStatus({ provider, stored: true, check: null });
+        addToast(chatText(settings.uiLocale, 'keyRemoveFailed'), 'error');
+      }
+    } finally {
+      if (generation === aiKeyCheckGenerationRef.current) setAiKeyBusy(false);
+    }
   };
 
   const [isAddLangOpen, setIsAddLangOpen] = useState(false);
@@ -580,15 +867,6 @@ export default function SettingsView() {
   // Roots the user isn't already syncing through — shown as quick-pick buttons.
   const availableCloudRoots = syncStatus?.roots.filter(r => r.name !== syncStatus.root) ?? [];
 
-  // Keep the "home base" language healthy after edit/rename/delete: the stored
-  // homeLanguage might now be stale (renamed code / deleted language). This is
-  // read-only and purely a UI reconciliation — it never mutates state itself.
-  // Reconcile the stored homeLanguage against the current language list so
-  // the Settings UI never points at a stale/renamed/deleted language id.
-  const effectiveHome = homeLanguage && languages.some(l => l.id === homeLanguage)
-    ? homeLanguage
-    : languages[0]?.id ?? 'en';
-
   // AI translation target: the saved choice while that language exists, else
   // the home language, else English. The reconciliation is read-only — the
   // stored setting is never rewritten by simply opening Settings.
@@ -665,59 +943,111 @@ export default function SettingsView() {
     setLangToEdit(null);
   };
 
-  const exportData = () => {
-    downloadBackup({ texts, vocabulary, languages, settings, gamification });
-    addToast(t('toasts.backupDownloaded'));
-  };
-
-  const isValidState = (data: unknown): data is AppState => {
-    if (!data || typeof data !== 'object') return false;
-    const d = data as Record<string, unknown>;
-    return (
-      Array.isArray(d.texts) &&
-      typeof d.vocabulary === 'object' && d.vocabulary !== null &&
-      Array.isArray(d.languages) &&
-      typeof d.settings === 'object' && d.settings !== null
-    );
+  const exportData = async () => {
+    if (exportingBackupRef.current) return;
+    exportingBackupRef.current = true;
+    setExportingBackup(true);
+    try {
+      const result = await exportBackup(
+        { texts, vocabulary, languages, settings, gamification, readingProgress },
+        { title: t('settings.exportBackup') },
+      );
+      if (result.outcome === 'shared') {
+        addToast(t('toasts.backupShared'));
+      } else if (result.outcome === 'downloaded') {
+        // Name the exact file so it can be found in the browser's download
+        // folder (Safar, 2026-12-15: a bare "downloaded" toast left him
+        // hunting for an unnamed file).
+        addToast(t('toasts.backupDownloaded', { filename: result.filename }));
+      }
+      // 'cancelled': no toast; exportBackup also leaves the auto-backup
+      // timestamp untouched so a cancelled share never suppresses a backup.
+    } catch {
+      addToast(t('toasts.backupExportFailed'), 'error');
+    } finally {
+      exportingBackupRef.current = false;
+      setExportingBackup(false);
+    }
   };
 
   const importData = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (importingBackupRef.current) {
+      e.target.value = '';
+      return;
+    }
+    importingBackupRef.current = true;
 
     const reader = new FileReader();
-    reader.onload = (event) => {
+    reader.onload = async (event) => {
       try {
-        const data = JSON.parse(event.target?.result as string);
-        if (!isValidState(data)) {
-          addToast(t('toasts.invalidBackup'), 'error');
+        let data: unknown;
+        try {
+          data = JSON.parse(event.target?.result as string);
+        } catch {
+          addToast(t('toasts.importFailed'), 'error');
+          return;
+        }
+        if (!isValidBackupState(data)) {
+          addToast(t('toasts.importFailed'), 'error');
           return;
         }
         // Pick only the known AppState fields (backups also carry version/exportedAt).
-        // readingProgress is deliberately NOT restored — saved positions would be
-        // stale/wrong against restored content; it resets to {} via importState.
-        importState({
-          texts: data.texts,
-          vocabulary: data.vocabulary,
-          languages: data.languages,
-          settings: data.settings,
-          gamification: data.gamification ?? createDefaultGamification(),
-          readingProgress: {},
-          preferences,
-        });
+        // readingProgress is restored sanitized against the imported texts
+        // (older backups without it sanitize to {}), and PRIV-03 consent
+        // keeps a backup from silently re-enabling AI on this device.
+        try {
+          await importState({
+            texts: sanitizeImportedTexts(data.texts),
+            vocabulary: sanitizeImportedVocabulary(data.vocabulary),
+            languages: data.languages,
+            settings: applyImportAiConsent(data.settings, settings.ai.enabled),
+            gamification: sanitizeImportedGamification(data.gamification),
+            readingProgress: sanitizeImportedReadingProgress(data.readingProgress, data.texts),
+            preferences,
+          });
+        } catch {
+          // Durable save failed: previous state is preserved by importState,
+          // so say exactly that instead of claiming the import landed.
+          addToast(t('toasts.importSaveFailed'), 'error');
+          return;
+        }
         addToast(t('toasts.backupImported'));
-      } catch {
-        addToast(t('toasts.importFailed'), 'error');
+      } finally {
+        importingBackupRef.current = false;
       }
     };
-    reader.readAsText(file);
+    reader.onerror = () => {
+      importingBackupRef.current = false;
+      addToast(t('toasts.importFailed'), 'error');
+    };
+    try {
+      reader.readAsText(file);
+    } catch {
+      importingBackupRef.current = false;
+      addToast(t('toasts.importFailed'), 'error');
+    }
     // Reset so re-selecting the same file triggers onChange again (e.g. retry after failure)
     e.target.value = '';
   };
 
-  const handleClearAllData = () => {
-    resetData();
-    addToast(t('toasts.allDataCleared'), 'info');
+  const handleClearAllData = async () => {
+    // Ref-backed guard: re-entry protection independent of render timing,
+    // alongside the state that disables the dialog buttons.
+    if (clearingDataRef.current) return;
+    clearingDataRef.current = true;
+    setClearingData(true);
+    try {
+      await resetData();
+      addToast(t('toasts.allDataCleared'), 'info');
+      setClearDialogOpen(false);
+    } catch {
+      addToast(t('toasts.clearDataFailed'), 'error');
+    } finally {
+      clearingDataRef.current = false;
+      setClearingData(false);
+    }
   };
 
   const formatBytes = (n: number): string => {
@@ -785,41 +1115,39 @@ export default function SettingsView() {
               <Label className="text-sm font-medium">{t('settings.theme')}</Label>
               <p className="text-xs text-muted-foreground">{t('settings.themeDesc')}</p>
             </div>
-            <Select
-              value={theme}
-              onValueChange={(val) => setTheme((val ?? 'system') as 'light' | 'dark' | 'system')}
-              items={[
-                { value: 'light', label: t('settings.themeLight') },
-                { value: 'dark', label: t('settings.themeDark') },
-                { value: 'system', label: t('settings.themeSystem') },
-              ]}
+            <div
+              role="group"
+              aria-label={t('settings.theme')}
+              className="grid w-full grid-cols-3 gap-1 rounded-control bg-muted p-1 sm:w-auto"
             >
-              <SelectTrigger className="w-full sm:w-36 data-[size=default]:h-11">
-                <Sun className="h-4 w-4 mr-2" />
-                <SelectValue placeholder={t('settings.theme')} />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="light">
-                  <div className="flex items-center gap-2">
-                    <Sun className="h-4 w-4" />
-                    {t('settings.themeLight')}
-                  </div>
-                </SelectItem>
-                <SelectItem value="dark">
-                  <div className="flex items-center gap-2">
-                    <Moon className="h-4 w-4" />
-                    {t('settings.themeDark')}
-                  </div>
-                </SelectItem>
-                <SelectItem value="system">
-                  <div className="flex items-center gap-2">
-                    <Monitor className="h-4 w-4" />
-                    {t('settings.themeSystem')}
-                  </div>
-                </SelectItem>
-              </SelectContent>
-            </Select>
+              {([
+                { value: 'light', label: t('settings.themeLight'), icon: Sun },
+                { value: 'dark', label: t('settings.themeDark'), icon: Moon },
+                { value: 'system', label: t('settings.themeSystem'), icon: Monitor },
+              ] as const).map(option => {
+                const active = theme === option.value;
+                const Icon = option.icon;
+                return (
+                  <button
+                    key={option.value}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setTheme(option.value)}
+                    className={cn(
+                      'inline-flex h-11 min-h-11 items-center justify-center gap-1.5 rounded-[10px] px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                      active
+                        ? 'bg-card text-foreground shadow-sm'
+                        : 'text-muted-foreground hover:text-foreground',
+                    )}
+                  >
+                    <Icon className="h-4 w-4" aria-hidden="true" />
+                    <span className="truncate">{option.label}</span>
+                  </button>
+                );
+              })}
+            </div>
           </div>
+          <AtmosphereSettingsPanel />
         </section>
 
         {/* Interface language — chrome locale, independent of content languages */}
@@ -907,37 +1235,7 @@ export default function SettingsView() {
               </h3>
               <p className="mt-1 text-sm text-muted-foreground">{t('settings.languagesDesc')}</p>
             </div>
-            <div className="flex gap-2 shrink-0">
-              <Select
-                value={effectiveHome}
-                onValueChange={(val) => { if (val) setHomeLanguage(val); }}
-              >
-                <SelectTrigger data-testid="home-language-select" className="w-full sm:w-48 h-11">
-                  <Globe className="h-4 w-4 mr-2" />
-                  <SelectValue placeholder={t('settings.homeLanguagePlaceholder')} />
-                </SelectTrigger>
-                <SelectContent>
-                  {languages.map(lang => (
-                    <SelectItem
-                      key={lang.id}
-                      value={lang.id}
-                      label={lang.name}
-                    >
-                      <div className="flex items-center gap-2">
-                        <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-primary/10 text-primary">
-                          {lang.id.substring(0, 2).toUpperCase()}
-                        </span>
-                        <span className="text-sm">{lang.name}</span>
-                        {lang.id === effectiveHome && (
-                          <span className="ml-auto text-[10px] font-mono font-bold uppercase tracking-wider text-primary">
-                            {t('settings.homeBadge')}
-                          </span>
-                        )}
-                      </div>
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+            <div className="flex w-full flex-col gap-2 sm:w-auto sm:shrink-0 sm:flex-row sm:items-center">
               <Button variant="outline" className="gap-2 h-11 w-full sm:w-auto" onClick={() => setIsAddLangOpen(true)}>
                 <Plus className="h-4 w-4" />
                 {t('settings.addLanguage')}
@@ -963,18 +1261,6 @@ export default function SettingsView() {
                     <p className="text-xs text-muted-foreground truncate mt-0.5">{lang.dictionaryUrlTemplate}</p>
                   )}
                 </div>
-                <div className={cn("shrink-0", lang.id === effectiveHome && "flex items-center")}>
-                  {lang.id === effectiveHome && (
-                    <span className="flex items-center gap-1.5 rounded-full bg-primary/10 px-2 py-0.5">
-                      <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground">
-                        <Check className="h-2.5 w-2.5" />
-                      </span>
-                      <span className="text-[10px] font-mono font-bold uppercase tracking-wider text-primary">
-                        {t('settings.homeBadge')}
-                      </span>
-                    </span>
-                  )}
-                </div>
                 <DropdownMenu>
                   <DropdownMenuTrigger asChild>
                     <Button variant="ghost" size="icon" className="h-11 w-11 shrink-0" aria-label={t('settings.actionsForAria', { name: lang.name })}>
@@ -998,14 +1284,6 @@ export default function SettingsView() {
                       <Trash2 className="h-4 w-4 mr-2" />
                       {t('common.delete')}
                     </DropdownMenuItem>
-                    {lang.id !== effectiveHome && (
-                      <DropdownMenuItem
-                        onClick={() => setHomeLanguage(lang.id)}
-                      >
-                        <Check className="h-4 w-4 mr-2" />
-                        {t('settings.makeHome')}
-                      </DropdownMenuItem>
-                    )}
                   </DropdownMenuContent>
                 </DropdownMenu>
               </div>
@@ -1115,7 +1393,7 @@ export default function SettingsView() {
                         key={root.name}
                         variant="outline"
                         size="sm"
-                        className="gap-1.5 h-11 w-full sm:h-9 sm:w-auto"
+                        className="gap-1.5 h-11 w-full sm:h-10 sm:w-auto"
                         disabled={switchingToRoot !== null}
                         onClick={() => setCloudConfirm({ name: root.name, path: root.path })}
                       >
@@ -1155,9 +1433,9 @@ export default function SettingsView() {
                 </div>
               </div>
               <div className="mt-4 flex flex-col gap-2 sm:mt-0 sm:flex-row sm:shrink-0">
-                <Button variant="outline" className="gap-2 h-11 w-full sm:w-auto" onClick={exportData}>
+                <Button variant="outline" className="gap-2 h-11 w-full sm:w-auto" onClick={() => { void exportData(); }} disabled={exportingBackup} aria-busy={exportingBackup}>
                   <Download className="h-4 w-4" />
-                  {t('settings.exportBackup')}
+                  {exportingBackup ? t('settings.exportingBackup') : t('settings.exportBackup')}
                 </Button>
                 <input
                   ref={importInputRef}
@@ -1184,7 +1462,7 @@ export default function SettingsView() {
               <Button
                 variant="ghost"
                 size="sm"
-                className="gap-1.5 text-muted-foreground"
+                className="min-h-11 gap-1.5 text-muted-foreground"
                 onClick={() => setShowSyncHelp(v => !v)}
               >
                 {t('settings.howSyncing')}
@@ -1229,13 +1507,13 @@ export default function SettingsView() {
                     <div className="rounded-lg border border-destructive/30 bg-destructive/5 p-2 text-xs leading-relaxed text-destructive">
                       <p>{chatText(settings.uiLocale, 'modelInvalid')}</p>
                       {modelIssue.suggestion && (
-                        <Button type="button" variant="outline" size="sm" className="mt-1.5 min-h-8 max-w-full" onClick={() => { const id = modelIssue.suggestion!.id; updateSettings({ ai: { ...settings.ai, openRouterModel: id } }); setModelIssue(null); addToast(chatText(settings.uiLocale, 'modelApplied')); }}>
+                        <Button type="button" variant="outline" size="sm" className="mt-1.5 min-h-11 max-w-full" onClick={() => { const id = modelIssue.suggestion!.id; updateSettings({ ai: { ...settings.ai, openRouterModel: id } }); setModelIssue(null); addToast(chatText(settings.uiLocale, 'modelApplied')); }}>
                           <span className="truncate">{chatText(settings.uiLocale, 'modelUseSuggestion')} · {modelIssue.suggestion.id}</span>
                         </Button>
                       )}
                     </div>
                   )}
-                  <button type="button" className="text-xs font-semibold text-primary underline-offset-2 hover:underline" onClick={() => { setManualModel(!manualModel); setModelIssue(null); }}>
+                  <button type="button" className="inline-flex min-h-11 items-center text-xs font-semibold text-primary underline-offset-2 hover:underline" onClick={() => { setManualModel(!manualModel); setModelIssue(null); }}>
                     {chatText(settings.uiLocale, manualModel ? 'pickFromList' : 'manualEntry')}
                   </button>
                 </div>
@@ -1255,14 +1533,20 @@ export default function SettingsView() {
                 <Button type="button" className="min-h-11 shrink-0" disabled={!aiKeyInput.trim() || aiKeyBusy} onClick={() => void handleSaveAiKey()}>{aiKeyBusy ? chatText(settings.uiLocale, 'keyChecking') : chatText(settings.uiLocale, 'saveKey')}</Button>
               </div>
               <div className="flex flex-wrap gap-2">
-                <Button type="button" variant="outline" size="sm" className="min-h-9" disabled={!aiKeyStored || aiKeyBusy} onClick={() => void handleTestAiKey()}>{chatText(settings.uiLocale, 'keyCheck')}</Button>
-                <Button type="button" variant="ghost" size="sm" className="min-h-9" disabled={!aiKeyStored || aiKeyBusy} onClick={() => void handleRemoveAiKey()}>{chatText(settings.uiLocale, 'keyRemove')}</Button>
+                <Button type="button" variant="outline" size="sm" className="min-h-11" disabled={!aiKeyStored || aiKeyBusy} onClick={() => void handleTestAiKey()}>{chatText(settings.uiLocale, 'keyCheck')}</Button>
+                <Button type="button" variant="ghost" size="sm" className="min-h-11" disabled={!aiKeyStored || aiKeyBusy} onClick={() => void handleRemoveAiKey()}>{chatText(settings.uiLocale, 'keyRemove')}</Button>
               </div>
               <label className="flex min-h-11 items-center gap-2 text-xs text-muted-foreground"><input type="checkbox" className="size-4 accent-primary" checked={webKeyOptIn} onChange={event => setWebKeyOptIn(event.target.checked)} />{chatText(settings.uiLocale, 'webOptIn')}</label>
               <p className="text-xs leading-relaxed text-muted-foreground">{chatText(settings.uiLocale, 'webKeyHelp')}</p>
             </div>
           </div>
         </div>
+      </section>
+
+      {/* About — the full guide lives here as one collapsible section. Home
+          links to it only from the empty state. */}
+      <section className="mt-8" aria-label={t('guide.title')}>
+        <UserGuide />
       </section>
 
       {/* Danger Zone — destructive actions, clearly separated */}
@@ -1276,7 +1560,15 @@ export default function SettingsView() {
             <p className="text-xs text-muted-foreground mt-0.5">{t('settings.clearAllDesc')}</p>
           </div>
         </div>
-        <Dialog>
+        <Dialog
+          open={clearDialogOpen}
+          onOpenChange={(open) => {
+            // Closing is forbidden while the durable clear is running, so a
+            // stray Escape/backdrop click cannot hide the operation mid-flight.
+            if (!open && clearingData) return;
+            setClearDialogOpen(open);
+          }}
+        >
           <DialogTrigger asChild>
             <Button variant="destructive" className="gap-2 h-11 w-full sm:w-auto shrink-0">
               <Trash2 className="h-4 w-4" />
@@ -1294,10 +1586,8 @@ export default function SettingsView() {
               </DialogDescription>
             </DialogHeader>
             <DialogFooter className="gap-2 sm:gap-0">
-              <DialogClose asChild>
-                <Button variant="outline">{t('common.cancel')}</Button>
-              </DialogClose>
-              <Button variant="destructive" onClick={handleClearAllData}>{t('settings.deleteEverything')}</Button>
+              <Button variant="outline" disabled={clearingData} onClick={() => setClearDialogOpen(false)}>{t('common.cancel')}</Button>
+              <Button variant="destructive" disabled={clearingData} onClick={() => void handleClearAllData()}>{t('settings.deleteEverything')}</Button>
             </DialogFooter>
           </DialogContent>
         </Dialog>

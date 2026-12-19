@@ -6,8 +6,14 @@ async function useLightTheme(page: Page) {
 
 async function openSettings(page: Page, mobile: boolean) {
   await page.goto('/');
-  await page.getByRole('button', { name: 'Settings', exact: true }).click();
-  await expect(page.getByRole('heading', { name: 'Settings', exact: true, level: mobile ? 2 : 1 })).toBeVisible();
+  if (mobile) {
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  } else {
+    await page.locator('aside').getByRole('button', { name: /^Settings/ }).click();
+  }
+  // Single PageHeader title (h1) on every width; the shell has no page name.
+  await expect(page.getByRole('heading', { name: 'Settings', exact: true, level: 1 })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Settings', exact: true })).toHaveCount(1);
 
   if (mobile) {
     await expect(page.getByRole('navigation').filter({ hasText: 'Library' })).toBeVisible();
@@ -28,6 +34,23 @@ async function expectBrickSurface(locator: Locator) {
   expect(styles.backgroundImage).toBe('none');
 }
 
+/** Computed color of a CSS custom property, normalized to rgb() for comparison. */
+async function expectBorderUsesToken(page: Page, locator: Locator, property: string, token: string) {
+  const [actual, raw] = await Promise.all([
+    locator.evaluate((element, prop) => getComputedStyle(element).getPropertyValue(prop), property),
+    page.evaluate((name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim(), token),
+  ]);
+  const toRgb = (value: string) => {
+    const hex = value.match(/^#([0-9a-f]{6})$/i);
+    if (hex) {
+      const n = Number.parseInt(hex[1], 16);
+      return `rgb(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255})`;
+    }
+    return value.replace(/\s+/g, '');
+  };
+  expect(toRgb(actual).replace(/\s+/g, '')).toBe(toRgb(raw).replace(/\s+/g, ''));
+}
+
 test.beforeEach(async ({ page }) => {
   await useLightTheme(page);
 });
@@ -44,6 +67,29 @@ test('Flat brick chrome and responsive Settings contract', async ({ page, viewpo
   await expect(exportButton).toHaveCount(1);
   await expect(importButton).toHaveCount(1);
 
+  // The restored header Toggle theme button is visible on every width and
+  // stays in sync with Settings > Appearance (aria-pressed): flipping it
+  // from the seeded light theme goes dark, flipping again returns light.
+  const themeGroup = page.getByRole('group', { name: 'Theme' });
+  await expect(themeGroup).toBeVisible();
+  await expect(themeGroup.getByRole('button', { name: /Light/ })).toHaveAttribute('aria-pressed', 'true');
+  const headerToggle = page.getByRole('button', { name: 'Toggle theme' });
+  await expect(headerToggle).toBeVisible();
+  await headerToggle.click();
+  await expect(page.locator('html')).toHaveClass(/dark/);
+  await expect(themeGroup.getByRole('button', { name: /Dark/ })).toHaveAttribute('aria-pressed', 'true');
+  await expect(themeGroup.getByRole('button', { name: /Light/ })).toHaveAttribute('aria-pressed', 'false');
+  await expectBrickSurface(header);
+  await headerToggle.click();
+  await expect(page.locator('html')).not.toHaveClass(/dark/);
+  await expect(themeGroup.getByRole('button', { name: /Light/ })).toHaveAttribute('aria-pressed', 'true');
+  await expect(headerToggle).toBeVisible();
+  await expectBrickSurface(header);
+  await themeGroup.getByRole('button', { name: /Dark/ }).click();
+  await expect(page.locator('html')).toHaveClass(/dark/);
+  await expect(themeGroup.getByRole('button', { name: /Dark/ })).toHaveAttribute('aria-pressed', 'true');
+  await expectBrickSurface(header);
+
   if (mobile) {
     await expectBrickSurface(page.locator('nav.app-bottom-bar'));
     await exportButton.scrollIntoViewIfNeeded();
@@ -58,16 +104,19 @@ test('Flat brick chrome and responsive Settings contract', async ({ page, viewpo
   } else {
     const sidebar = page.locator('aside');
     await expectBrickSurface(sidebar);
-    await expect(sidebar).toHaveCSS('border-right-color', 'rgb(229, 226, 209)');
+    // Token-relative: the rail edge follows --sidebar-border in both themes
+    // (dark is active here), never a hard-coded legacy rgb.
+    await expectBorderUsesToken(page, sidebar, 'border-right-color', '--sidebar-border');
 
-    await page.getByRole('button', { name: 'Add Language' }).click();
+    await page.getByRole('button', { name: /Add Language/ }).click();
     await expectBrickSurface(page.getByRole('dialog'));
     await page.getByRole('button', { name: 'Cancel' }).click();
-
-    await page.getByRole('button', { name: 'Toggle theme' }).click();
-    await expect(page.locator('html')).toHaveClass(/dark/);
     await expectBrickSurface(sidebar);
-    await expect(sidebar).toHaveCSS('border-right-color', 'rgb(42, 42, 38)');
+
+    // Back to light through the same segmented control; token follows along.
+    await themeGroup.getByRole('button', { name: /Light/ }).click();
+    await expect(page.locator('html')).not.toHaveClass(/dark/);
+    await expectBorderUsesToken(page, sidebar, 'border-right-color', '--sidebar-border');
   }
 
   // The refraction filter existed only for the glass treatment.
@@ -75,4 +124,38 @@ test('Flat brick chrome and responsive Settings contract', async ({ page, viewpo
 
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
   expect(overflow).toBeLessThanOrEqual(1);
+});
+
+test('header Toggle theme flips system dark to light on the very first click', async ({ browser }) => {
+  // Dedicated dark colorScheme context with NO stored briklet-theme: the
+  // app boots on ThemeProvider defaultTheme="system", which resolves dark.
+  // (The file-level beforeEach seeds the fixture `page` only, never this
+  // fresh context.)
+  const context = await browser.newContext({ colorScheme: 'dark' });
+  try {
+    const sysPage = await context.newPage();
+    await sysPage.goto('/');
+    await expect(sysPage.locator('html')).toHaveClass(/dark/);
+    expect(await sysPage.evaluate(() => localStorage.getItem('briklet-theme'))).toBeNull();
+
+    const headerToggle = sysPage.getByRole('button', { name: 'Toggle theme' });
+    await expect(headerToggle).toBeVisible();
+    // Home renders a second <header> (hero); the brick surface under test
+    // here is the app top bar carrying the toggle.
+    await expectBrickSurface(sysPage.locator('header.app-top-bar'));
+
+    // First click resolves the effective (system-dark) state and flips to
+    // an explicit light instead of wrongly re-selecting dark.
+    await headerToggle.click();
+    await expect(sysPage.locator('html')).not.toHaveClass(/dark/);
+    expect(await sysPage.evaluate(() => localStorage.getItem('briklet-theme'))).toBe('light');
+
+    // And it flips straight back to dark from there.
+    await headerToggle.click();
+    await expect(sysPage.locator('html')).toHaveClass(/dark/);
+    expect(await sysPage.evaluate(() => localStorage.getItem('briklet-theme'))).toBe('dark');
+    await expectBrickSurface(sysPage.locator('header.app-top-bar'));
+  } finally {
+    await context.close();
+  }
 });

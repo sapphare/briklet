@@ -43,13 +43,13 @@ assert(isSupportedLocale(undefined) === false, 'undefined is rejected');
 // Translation + interpolation
 await i18n.changeLanguage('en');
 assert(i18n.t('nav.home') === 'Home', 'en resolves nav.home');
-assert(i18n.t('home.dashboardTitle') === 'Briklet Dashboard', 'en resolves home.dashboardTitle');
-assert(i18n.t('home.subtitle') === 'Continue reading where you left off or review due flashcards', 'en resolves home.subtitle');
+assert(i18n.t('home.dashboardTitle') === 'Your reading', 'en resolves home.dashboardTitle');
+assert(i18n.t('home.subtitle') === "Pick up where you left off, or review what's due.", 'en resolves home.subtitle');
 
 await i18n.changeLanguage('ru');
 assert(i18n.t('nav.home') === 'Главная', 'ru resolves nav.home');
-assert(i18n.t('home.dashboardTitle') === 'Панель управления', 'ru resolves home.dashboardTitle');
-assert(i18n.t('home.subtitle') === 'Продолжи чтение с места остановки или повтори карточки', 'ru resolves home.subtitle');
+assert(i18n.t('home.dashboardTitle') === 'Ваше чтение', 'ru resolves home.dashboardTitle');
+assert(i18n.t('home.subtitle') === 'Продолжите чтение или повторите то, что пора.', 'ru resolves home.subtitle');
 
 // Missing keys
 i18n.addResourceBundle('en', 'common', { __probe: 'English only' }, true, true);
@@ -197,5 +197,27 @@ assert(
   singleBracePlaceholders.length === 0,
   `single-brace placeholders render literally (use {{name}}): ${singleBracePlaceholders.join(', ')}`,
 );
+
+// R4: the user-facing "home language" concept is gone (spec 2026-12-15):
+// its three keys removed from BOTH locales, remaining copy rewritten.
+// settings.homeLanguage stays in storage as an invisible legacy default.
+{
+  const en = i18n.getResourceBundle('en', 'common');
+  const ru = i18n.getResourceBundle('ru', 'common');
+  for (const [label, bundle] of [['EN', en], ['RU', ru]]) {
+    for (const gone of ['homeLanguagePlaceholder', 'homeBadge', 'makeHome']) {
+      assert(!(gone in bundle.settings), `${label}: settings.${gone} removed (R4)`);
+    }
+  }
+  assert(en.settings.languagesDesc === 'Add, edit, or remove the languages you are learning.', 'EN languagesDesc rewritten without home language');
+  assert(ru.settings.languagesDesc === 'Добавляй, изменяй и удаляй изучаемые языки.', 'RU languagesDesc rewritten without home language');
+  assert(en.chat.translateIntoHelp === 'AI translations fill the word card in this language.', 'EN translateIntoHelp rewritten without home language');
+  assert(ru.chat.translateIntoHelp === 'ИИ-перевод подставляет перевод в карточку слова на этом языке.', 'RU translateIntoHelp rewritten without home language');
+  // Review undo (2026-12-15): Back + Back-to-previous keys in BOTH locales.
+  assert(en.review.back === 'Back', 'EN review.back present');
+  assert(ru.review.back === 'Назад', 'RU review.back present');
+  assert(en.review.backToPrevious === 'Back to previous card', 'EN review.backToPrevious present');
+  assert(ru.review.backToPrevious === 'Вернуться к предыдущей карточке', 'RU review.backToPrevious present');
+}
 
 console.log('ALL I18N ASSERTIONS PASSED ✅');

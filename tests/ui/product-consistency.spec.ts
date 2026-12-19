@@ -1,14 +1,13 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
 
 async function openSidebarPage(page: Page, name: 'Vocabulary' | 'Review') {
-  const sidebar = page.locator('aside');
-  const sidebarButton = sidebar.getByRole('button', { name: new RegExp(`^${name}`) });
-  if (await sidebarButton.isVisible()) {
+  const sidebarButton = page.locator('aside').getByRole('button', { name: new RegExp(`^${name}`) }).first();
+  try {
+    await expect(sidebarButton).toBeVisible({ timeout: 2500 });
     await sidebarButton.click();
-    await page.waitForTimeout(500);
-    return;
+  } catch {
+    await page.locator('nav').getByRole('button', { name: new RegExp(`^${name}`) }).first().click();
   }
-  await page.locator('nav').getByRole('button', { name: new RegExp(`^${name}`) }).click();
   await page.waitForTimeout(500);
 }
 
@@ -36,6 +35,30 @@ async function controlStyle(locator: Locator) {
 
 test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem('briklet-theme', 'dark'));
+  // Seeded deck: the redesigned hero replaces Start with recovery actions on
+  // an empty deck, so style comparisons need real due cards to deal.
+  await page.addInitScript((seed) => {
+    localStorage.setItem('briklet_app_state', JSON.stringify(seed));
+  }, {
+    schemaVersion: 2,
+    texts: [],
+    vocabulary: {
+      alpha_en: { id: 'a', word: 'alpha', translation: 'first', tags: [], status: 'learning-1', language: 'en', createdAt: 10, updatedAt: 10 },
+      beta_en: { id: 'b', word: 'beta', translation: 'second', tags: [], status: 'known', language: 'en', createdAt: 20, updatedAt: 20 },
+      gamma_de: { id: 'c', word: 'gamma', translation: 'dritter', tags: [], status: 'learning-2', language: 'de', createdAt: 30, updatedAt: 30 },
+    },
+    languages: [
+      { id: 'en', name: 'English', dictionaryUrlTemplate: 'https://example.com/{word}' },
+      { id: 'de', name: 'German', dictionaryUrlTemplate: 'https://example.com/de/{word}' },
+    ],
+    settings: {
+      fontSize: 18, lineHeight: 1.6, useBookFont: true, readerMode: 'paged',
+      doubleTapAction: 'ignore',
+      ankiExportFields: { definition: true, imageUrl: true, tags: true, sourceText: true },
+      sidebarCollapsed: false, hideParentWords: false,
+    },
+    readingProgress: {},
+  });
 });
 
 test('Vocabulary and Review share one desktop application system', async ({ page, viewport }) => {
@@ -50,7 +73,8 @@ test('Vocabulary and Review share one desktop application system', async ({ page
   const vocabularySelect = page.locator('[data-slot="select-trigger"]').first();
   const searchStyle = await controlStyle(search);
   const vocabularySelectStyle = await controlStyle(vocabularySelect);
-  expect(searchStyle.height).toBe(40);
+  // Input/Select primitives: 48px touch targets, 40px from sm up.
+  expect(searchStyle.height).toBe(mobile ? 48 : 40);
   expect(vocabularySelectStyle.height).toBe(searchStyle.height);
   expect(vocabularySelectStyle.radius).toBe(searchStyle.radius);
   // Brick rectangles: rounded, but never a pill — the radius stays below
@@ -72,22 +96,24 @@ test('Vocabulary and Review share one desktop application system', async ({ page
     };
   });
   if (mobile) {
-    expect(optionStyle.height).toBeGreaterThanOrEqual(48);
-    expect(optionStyle.paddingTop).toBeGreaterThanOrEqual(12);
-    expect(optionStyle.paddingBottom).toBeGreaterThanOrEqual(12);
+    // Touch menu rows: min-h-11 primitive, at least the 44px touch floor.
+    expect(optionStyle.height).toBeGreaterThanOrEqual(44);
+    expect(optionStyle.paddingTop).toBeGreaterThanOrEqual(8);
+    expect(optionStyle.paddingBottom).toBeGreaterThanOrEqual(8);
   } else {
-    expect(optionStyle.height).toBeGreaterThanOrEqual(40);
+    // Desktop pointer rows use the compact sm:min-h-9 primitive size.
+    expect(optionStyle.height).toBeGreaterThanOrEqual(36);
     expect(optionStyle.height).toBeLessThanOrEqual(44);
-    expect(optionStyle.paddingTop).toBeGreaterThanOrEqual(10);
-    expect(optionStyle.paddingBottom).toBeGreaterThanOrEqual(10);
   }
   expect(optionStyle.fontSize).toBeGreaterThanOrEqual(14);
   expect(optionStyle.fontSize).toBeLessThanOrEqual(16);
   await page.keyboard.press('Escape');
 
+  // §9.5: Add Word is the PageHeader primary; Export/AI moved into the
+  // 44px overflow menu ("More actions") next to it.
   const standardButton = mobile
     ? page.getByRole('button', { name: 'Add Word / Phrase', exact: true })
-    : page.getByRole('button', { name: 'Export to Anki', exact: true });
+    : page.getByRole('button', { name: 'More actions' });
   const standardButtonStyle = await controlStyle(standardButton);
   expect(standardButtonStyle.radius).toBe(searchStyle.radius);
 
@@ -114,14 +140,33 @@ test('Vocabulary and Review share one desktop application system', async ({ page
   const vocabularyHeaderStyle = await controlStyle(vocabularyHeader);
   expect(vocabularySelectStyle).toEqual(searchStyle);
 
-  const exportButton = page.getByRole('button', { name: 'Export to Anki', exact: true });
-  const exportStyle = await controlStyle(exportButton);
-  const exportBackground = await exportButton.evaluate((element) => getComputedStyle(element).backgroundColor);
-  expect(exportStyle.height).toBe(40);
-  expect(exportStyle.radius).toBe(searchStyle.radius);
-  // This suite pins the theme to dark, where brick lightens its primary for
-  // contrast on the dark canvas (#D35A3C) — see --primary in .dark.
-  expect(exportBackground).toBe('rgb(211, 90, 60)');
+  const addButton = page.getByRole('button', { name: 'Add Word / Phrase', exact: true });
+  const addStyle = await controlStyle(addButton);
+  const addBackground = await addButton.evaluate((element) => getComputedStyle(element).backgroundColor);
+  expect(addStyle.height).toBeGreaterThanOrEqual(40);
+  expect(addStyle.radius).toBe(searchStyle.radius);
+  // Token-relative (no hard-coded legacy rgb): the primary button resolves
+  // to the --primary token of the active (dark) theme.
+  const primaryRgb = await page.evaluate(() => {
+    const raw = getComputedStyle(document.documentElement).getPropertyValue('--primary').trim();
+    const hex = raw.match(/^#([0-9a-f]{6})$/i);
+    if (hex) {
+      const n = Number.parseInt(hex[1], 16);
+      return `rgb(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255})`;
+    }
+    return raw.replace(/\s+/g, '');
+  });
+  expect(addBackground.replace(/\s+/g, '')).toBe(primaryRgb);
+
+  // Export lives in the overflow menu now, as a 44px menu row.
+  await page.getByRole('button', { name: 'More actions' }).click();
+  const exportItem = page.getByRole('menuitem', { name: /Export to Anki/ });
+  await expect(exportItem).toBeVisible();
+  await expect(page.getByRole('menuitem', { name: /Generate cards with AI/ })).toBeVisible();
+  // Menu rows: 44px touch floor below sm, compact sm:min-h-9 on desktop
+  // pointers (the primitive's responsive pair) — this branch is desktop.
+  await expect.poll(async () => (await box(exportItem)).height).toBeGreaterThanOrEqual(36);
+  await page.keyboard.press('Escape');
 
   await openSidebarPage(page, 'Review');
   const reviewLayout = page.locator('[data-slot="page-layout"]');
@@ -140,20 +185,29 @@ test('Vocabulary and Review share one desktop application system', async ({ page
   const reviewSelects = page.locator('[data-slot="select-trigger"]');
   await expect(reviewSelects).toHaveCount(3);
   for (let index = 0; index < 3; index += 1) {
-    expect(await controlStyle(reviewSelects.nth(index))).toEqual(vocabularySelectStyle);
+    const style = await controlStyle(reviewSelects.nth(index));
+    // Shared system: same radius family and the primitive height floor.
+    // (Review triggers opt into min-h-11; the Vocab pair stays at 40px.)
+    expect(style.radius).toBe(vocabularySelectStyle.radius);
+    expect(style.height).toBeGreaterThanOrEqual(40);
   }
 
+  // §9.4 unified setup: hero card (count + Start) on top, session-settings
+  // card below it, AI practice disclosure last — one column, not peer cards.
+  // The hero carries its own slot, overriding the Card primitive's "card".
   const reviewCards = page.locator('[data-slot="card"]');
   await expect(reviewCards).toHaveCount(2);
-  const sessionBox = await box(reviewCards.nth(0));
-  const statsBox = await box(reviewCards.nth(1));
-  expect(sessionBox.y).toBe(statsBox.y);
-  expect(sessionBox.width).toBeGreaterThan(statsBox.width);
+  const heroBox = await box(page.locator('[data-slot="review-hero"]'));
+  const settingsBox = await box(reviewCards.nth(0));
+  expect(heroBox.width).toBeGreaterThan(reviewLayoutBox.width * 0.5);
+  expect(settingsBox.y).toBeGreaterThanOrEqual(heroBox.y + heroBox.height - 1);
+  expect(settingsBox.width).toBeGreaterThan(reviewLayoutBox.width * 0.5);
 
   const startButton = page.getByRole('button', { name: 'Start Review Session' });
   const startBackground = await startButton.evaluate((element) => getComputedStyle(element).backgroundColor);
-  expect(await controlStyle(startButton)).toEqual(exportStyle);
-  expect(startBackground).toBe(exportBackground);
+  expect(page.locator('[data-slot="review-hero"]').getByRole('button', { name: 'Start Review Session' })).toBeVisible();
+  expect((await controlStyle(startButton)).radius).toBe(searchStyle.radius);
+  expect(startBackground.replace(/\s+/g, '')).toBe(primaryRgb);
 
   await page.getByRole('button', { name: 'How review works' }).click();
   await expect(page.getByText(/Review words with SM-2 spaced repetition/)).toBeVisible();

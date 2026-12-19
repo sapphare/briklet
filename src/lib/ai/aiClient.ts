@@ -1,4 +1,5 @@
 import type { AiSettings } from '../../types.ts';
+import { redactSecrets } from './privacy.ts';
 
 export type AiRole = 'system' | 'user' | 'assistant';
 export interface AiMessage { role: AiRole; content: string }
@@ -38,7 +39,7 @@ export class AiClientError extends Error {
   readonly code: AiErrorCode;
   /** Provider-supplied explanation, when it sent one (safe: no key material). */
   readonly detail?: string;
-  constructor(code: AiErrorCode, detail?: string) { super(code); this.code = code; this.detail = detail; this.name = 'AiClientError'; }
+  constructor(code: AiErrorCode, detail?: string) { super(code); this.code = code; this.detail = detail ? redactSecrets(detail) : detail; this.name = 'AiClientError'; }
 }
 
 /** Shape of an error body from OpenRouter or Anthropic. Both nest the useful
@@ -62,16 +63,39 @@ async function providerErrorInfo(response: Response, signal?: AbortSignal): Prom
     const nested = typeof body?.error === 'object' && body.error !== null ? body.error : undefined;
     const message = typeof body?.error === 'string' ? body.error : nested?.message ?? body?.message;
     return {
-      message: typeof message === 'string' && message.trim() ? message.trim().slice(0, 200) : undefined,
+      message: typeof message === 'string' && message.trim() ? redactSecrets(message.trim()).slice(0, 200) : undefined,
       status: typeof nested?.status === 'number' ? nested.status : undefined,
       code: typeof nested?.code === 'number' || typeof nested?.code === 'string' ? nested.code : undefined,
       providerName: typeof nested?.metadata?.provider_name === 'string' ? nested.metadata.provider_name : undefined,
-      raw: typeof nested?.metadata?.raw === 'string' ? nested.metadata.raw.slice(0, 400) : undefined,
+      raw: typeof nested?.metadata?.raw === 'string' ? redactSecrets(nested.metadata.raw).slice(0, 400) : undefined,
     };
   } catch (error) {
     if (signal?.aborted) throw error;
     return {};
   }
+}
+
+/** Extract a ProviderErrorInfo from one already-parsed error envelope value
+    (HTTP-200 `{error}` bodies and mid-stream error events share this shape).
+    Message/raw are secret-scrubbed here, before any classifier or detail
+    can carry credential-shaped text out of the module (PRIV-01). */
+function envelopeInfo(envelope: unknown): ProviderErrorInfo {
+  if (typeof envelope === 'string') {
+    return { message: redactSecrets(envelope).slice(0, 200) };
+  }
+  const nested = (envelope ?? {}) as {
+    message?: unknown;
+    status?: unknown;
+    code?: unknown;
+    metadata?: { provider_name?: unknown; raw?: unknown };
+  };
+  return {
+    message: typeof nested.message === 'string' ? redactSecrets(nested.message).slice(0, 200) : undefined,
+    status: typeof nested.status === 'number' ? nested.status : undefined,
+    code: typeof nested.code === 'number' || typeof nested.code === 'string' ? nested.code : undefined,
+    providerName: typeof nested.metadata?.provider_name === 'string' ? nested.metadata.provider_name : undefined,
+    raw: typeof nested.metadata?.raw === 'string' ? redactSecrets(nested.metadata.raw).slice(0, 400) : undefined,
+  };
 }
 
 /** True when a 429 body blames the upstream provider instead of this account. */
@@ -98,6 +122,7 @@ function codeForStatus(status: number): AiErrorCode {
   if (status === 401) return 'unauthorized';
   if (status === 402) return 'credits';
   if (status === 403) return 'forbidden';
+  if (status === 429) return 'rate-limited';
   if (status === 404) return 'model-unavailable';
   if (status === 400 || status === 422) return 'bad-request';
   return 'unavailable';
@@ -107,6 +132,7 @@ function codeForStatus(status: number): AiErrorCode {
     upstream failures). Classify by the embedded status, then by wording. */
 function codeForEnvelope(info: ProviderErrorInfo): AiErrorCode {
   const embeddedStatus = info.status ?? (typeof info.code === 'number' ? info.code : undefined);
+  if (embeddedStatus === 429) return isUpstreamLimit(info) ? 'provider-busy' : 'rate-limited';
   if (embeddedStatus && embeddedStatus !== 200) {
     const mapped = codeForStatus(embeddedStatus);
     if (mapped !== 'unavailable') return mapped;
@@ -134,6 +160,10 @@ export interface AiOptions {
   /** Ask OpenRouter for a JSON object response. Set only by
       requestStructuredAi; Anthropic stays instruction-based. */
   jsonMode?: boolean;
+  /** Internal: skip the local token bucket because the same user action
+      already paid one token. Set only by chatCompleteStream's fallback, so a
+      stream-rejected request costs one local allowance, not two (§F8). */
+  skipThrottle?: boolean;
 }
 
 /** Default output budget when a caller does not pass one. */
@@ -366,7 +396,9 @@ async function completeChat(messages: AiMessage[], opts: AiOptions, retry: Retry
   // A caller cancellation (user cancel / superseded request) is not a timeout
   // and never reaches the network.
   if (opts.signal?.aborted) throw new AiClientError('cancelled');
-  if (!consumeToken()) throw new AiClientError('rate-limited');
+  // skipThrottle is only set by the streaming fallback, which already paid for
+  // this user action before the provider rejected the stream request.
+  if (!opts.skipThrottle && !consumeToken()) throw new AiClientError('rate-limited');
   const anthropic = settings.provider === 'anthropic';
   const requested = normalizedOutputBudget(opts.maxTokens ?? DEFAULT_MAX_TOKENS);
   const model = activeModel(settings);
@@ -433,18 +465,7 @@ async function completeChat(messages: AiMessage[], opts: AiOptions, retry: Retry
       // HTTP 200 with an error envelope is a failure, not an answer.
       const envelope = (data as { error?: unknown })?.error;
       if (envelope !== undefined && envelope !== null) {
-        const info: ProviderErrorInfo = typeof envelope === 'string'
-          ? { message: envelope.slice(0, 200) }
-          : {
-              message: typeof (envelope as { message?: unknown }).message === 'string' ? (envelope as { message: string }).message.slice(0, 200) : undefined,
-              status: typeof (envelope as { status?: unknown }).status === 'number' ? (envelope as { status: number }).status : undefined,
-              code: typeof (envelope as { code?: unknown }).code === 'number' || typeof (envelope as { code?: unknown }).code === 'string'
-                ? (envelope as { code: number | string }).code : undefined,
-              providerName: typeof (envelope as { metadata?: { provider_name?: unknown } }).metadata?.provider_name === 'string'
-                ? (envelope as { metadata: { provider_name: string } }).metadata.provider_name : undefined,
-              raw: typeof (envelope as { metadata?: { raw?: unknown } }).metadata?.raw === 'string'
-                ? (envelope as { metadata: { raw: string } }).metadata.raw.slice(0, 400) : undefined,
-            };
+        const info = envelopeInfo(envelope);
         if (isRateLimitEnvelope(info)) {
           if (!isQuotaLimit(info) && attempt === 1 && !retry.used) {
             retry.used = true;
@@ -505,6 +526,341 @@ export async function chatComplete(messages: AiMessage[], opts: AiOptions): Prom
   if (result.reasoning) throw new AiClientError('truncated', 'reasoning used the whole output budget');
   throw new AiClientError('invalid-response');
 }
+
+/** Streaming tutor replies (§17). Same gates, headers and token budget as
+    chatComplete, but tokens reach `onDelta` as they arrive.
+
+    Contract (consumed by BrikkyChatDialog):
+    - Throws before any token for disabled / not-configured / cancelled /
+      unauthorized / credits / offline / rate-limited: the UI shows the same
+      actionable state it already shows for a failed chat.
+    - Once at least one token arrived, a cancellation, timeout, provider
+      failure or output cap resolves `{ interrupted: true }` with the partial
+      text instead of throwing: completed text is never thrown away.
+    - A provider that rejects `stream: true` (400/422 naming stream) or answers
+      with plain JSON falls back to one non-streaming request, delivered as a
+      single onDelta call. No other automatic retry is added here.
+    - `finishReason: 'length'` sets interrupted: the answer is visibly cut.
+    - Callers stop generation with their own AbortController via `opts.signal`. */
+export interface AiStreamOptions extends AiOptions {
+  onDelta?: (chunk: string) => void;
+  /** Abort when no event arrives for this long. Default 45 s. */
+  idleTimeoutMs?: number;
+}
+
+export interface AiStreamResult {
+  text: string;
+  /** True when the reply is not a clean, complete stop. */
+  interrupted: boolean;
+  finishReason: 'stop' | 'length' | 'cancelled' | 'error';
+  /** Set when the stream failed after some text was already delivered. */
+  errorCode?: AiErrorCode;
+}
+
+const STREAM_IDLE_TIMEOUT_MS = 45_000;
+
+/** First blank-line-separated block boundary, LF or CRLF. */
+function eventBoundary(buffer: string): { index: number; length: number } {
+  const lf = buffer.indexOf('\n\n');
+  const crlf = buffer.indexOf('\r\n\r\n');
+  if (lf === -1 && crlf === -1) return { index: -1, length: 0 };
+  if (crlf !== -1 && (lf === -1 || crlf < lf)) return { index: crlf, length: 4 };
+  return { index: lf, length: 2 };
+}
+
+/** One SSE block → its joined `data:` payload, or '' for comments/keepalives. */
+function eventPayload(block: string): string {
+  const lines = block.split('\n');
+  const data: string[] = [];
+  for (const raw of lines) {
+    const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+    if (!line.startsWith('data:')) continue;
+    data.push(line.slice(5).replace(/^ /, ''));
+  }
+  return data.join('\n');
+}
+
+function streamTokenBudget(opts: AiOptions, anthropic: boolean): number {
+  const requested = normalizedOutputBudget(opts.maxTokens ?? DEFAULT_MAX_TOKENS);
+  return Math.min(RETRY_ESCALATION_CAP, requestTokenBudget(requested, anthropic ? '' : activeModel(opts.settings)));
+}
+
+/** Anthropic's mid-stream error event and OpenRouter's error envelope both
+    carry a type/status; reuse the non-streaming classifier so codes agree. */
+function streamErrorCode(providerType: string | undefined, message: string | undefined): AiErrorCode {
+  if (providerType) {
+    if (/authentication/i.test(providerType)) return 'unauthorized';
+    if (/permission/i.test(providerType)) return 'forbidden';
+    if (/rate.?limit|too.?many/i.test(providerType)) return 'rate-limited';
+    if (/overloaded|capacity/i.test(providerType)) return 'provider-busy';
+    if (/invalid.?request/i.test(providerType)) return 'bad-request';
+  }
+  const text = message ?? '';
+  if (/rate limit|too many requests/i.test(text)) return 'rate-limited';
+  if (/overload|capacity|unavailable/i.test(text)) return 'provider-busy';
+  if (/insufficient|credit/i.test(text)) return 'credits';
+  if (/unauthori|invalid[^.]{0,20}key/i.test(text)) return 'unauthorized';
+  return 'unavailable';
+}
+
+/** Parses one provider event into text/finish info. Returns false only for the
+    OpenRouter `[DONE]` sentinel. Malformed events are skipped: a keepalive or
+    a provider-specific frame must not break the answer. */
+function consumeStreamEvent(
+  payload: string,
+  anthropic: boolean,
+  emit: (chunk: string) => void,
+  state: { finishReason?: string; errorCode?: AiErrorCode; sawDone?: boolean; errorDetail?: string },
+): boolean {
+  if (!payload) return true;
+  if (payload === '[DONE]') { state.sawDone = true; return false; }
+  let parsed: unknown;
+  try { parsed = JSON.parse(payload); } catch { return true; }
+  if (!parsed || typeof parsed !== 'object') return true;
+  const event = parsed as Record<string, unknown>;
+  if (anthropic) {
+    const type = typeof event.type === 'string' ? event.type : '';
+    if (type === 'content_block_delta') {
+      const delta = event.delta as { type?: string; text?: unknown } | undefined;
+      if (delta?.type === 'text_delta' && typeof delta.text === 'string') emit(delta.text);
+      return true;
+    }
+    if (type === 'message_delta') {
+      const delta = event.delta as { stop_reason?: unknown } | undefined;
+      if (typeof delta?.stop_reason === 'string') state.finishReason = delta.stop_reason;
+      return true;
+    }
+    if (type === 'message_stop') {
+      state.sawDone = true;
+      return true;
+    }
+    if (type === 'error') {
+      const error = event.error as { type?: unknown; message?: unknown } | undefined;
+      const message = typeof error?.message === 'string' ? redactSecrets(error.message) : undefined;
+      state.errorCode = streamErrorCode(
+        typeof error?.type === 'string' ? error.type : undefined,
+        message,
+      );
+      state.errorDetail = message ? message.slice(0, 200) : undefined;
+      return false;
+    }
+    return true;
+  }
+  // OpenRouter / OpenAI-compatible
+  const envelope = event.error;
+  if (envelope !== undefined && envelope !== null) {
+    const info = envelopeInfo(envelope);
+    const mapped = codeForEnvelope(info);
+    state.errorCode = mapped === 'unavailable' ? streamErrorCode(undefined, info.message) : mapped;
+    state.errorDetail = info.message;
+    return false;
+  }
+  const choice = (event.choices as { delta?: { content?: unknown }; finish_reason?: unknown }[] | undefined)?.[0];
+  if (!choice) return true;
+  const content = choice.delta?.content;
+  if (typeof content === 'string') emit(content);
+  else if (Array.isArray(content)) {
+    for (const part of content) {
+      if (typeof part === 'string') emit(part);
+      else if (part && typeof (part as { text?: unknown }).text === 'string') emit((part as { text: string }).text);
+    }
+  }
+  if (typeof choice.finish_reason === 'string') state.finishReason = choice.finish_reason;
+  return true;
+}
+
+export async function chatCompleteStream(messages: AiMessage[], opts: AiStreamOptions): Promise<AiStreamResult> {
+  const { settings, apiKey } = opts;
+  if (!settings.enabled) throw new AiClientError('disabled');
+  if (settings.mode !== 'own-key' || !apiKey) throw new AiClientError('not-configured');
+  if (opts.signal?.aborted) throw new AiClientError('cancelled');
+  if (!consumeToken()) throw new AiClientError('rate-limited');
+  const anthropic = settings.provider === 'anthropic';
+  const model = activeModel(settings);
+  const budget = streamTokenBudget(opts, anthropic);
+  const body = anthropic
+    ? {
+        model: settings.anthropicModel,
+        max_tokens: budget,
+        system: messages.filter(m => m.role === 'system').map(m => m.content).join('\n'),
+        messages: messages.filter(m => m.role !== 'system'),
+        stream: true,
+      }
+    : { model, messages, max_tokens: budget, stream: true };
+
+  const controller = new AbortController();
+  let timedOut = false;
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  const resetIdle = () => {
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => { timedOut = true; controller.abort(); }, opts.idleTimeoutMs ?? STREAM_IDLE_TIMEOUT_MS);
+  };
+  const onAbort = () => controller.abort();
+  opts.signal?.addEventListener('abort', onAbort, { once: true });
+  let text = '';
+  const emit = (chunk: string) => {
+    if (!chunk) return;
+    text += chunk;
+    try { opts.onDelta?.(chunk); } catch { /* a unmounted listener must not break the stream */ }
+  };
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  let finalizing = false;
+
+  /** Partial-text settlement: never discard what the learner already saw. */
+  const partial = (finishReason: AiStreamResult['finishReason'], errorCode?: AiErrorCode): AiStreamResult => ({
+    text,
+    interrupted: true,
+    finishReason,
+    ...(errorCode ? { errorCode } : {}),
+  });
+
+  /** One non-streaming request for providers that reject streaming. */
+  const nonStreaming = async (): Promise<AiStreamResult> => {
+    // The stream attempt already consumed one local token; do not charge the
+    // same user action twice (§F8).
+    const answer = await chatComplete(messages, { ...opts, signal: controller.signal, jsonMode: false, skipThrottle: true });
+    emit(answer);
+    return { text, interrupted: false, finishReason: 'stop' };
+  };
+
+  try {
+    resetIdle();
+    // One bounded 429 retry before any token (same budget as chatComplete);
+    // a 429 never produced visible text, so retrying cannot duplicate output.
+    let response: Awaited<ReturnType<typeof fetch>>;
+    for (let attempt = 1; ; attempt++) {
+      response = await (opts.fetchImpl ?? fetch)(
+        anthropic ? 'https://api.anthropic.com/v1/messages' : 'https://openrouter.ai/api/v1/chat/completions',
+        {
+          method: 'POST',
+          headers: anthropic
+            ? { 'Content-Type': 'application/json', 'x-api-key': apiKey, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' }
+            : { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        },
+      );
+      if (response.ok) break;
+      const info = await providerErrorInfo(response, controller.signal);
+      if (response.status === 429 && attempt === 1 && !isQuotaLimit(info)) {
+        await waitForRetry(retryWaitMs(response), controller);
+        continue;
+      }
+      if (response.status === 429) {
+        // Same settlement as completeChat: quota-immediate or post-retry,
+        // upstream overload is provider-busy, never a generic unavailable.
+        throw new AiClientError(isUpstreamLimit(info) ? 'provider-busy' : 'rate-limited', info.message);
+      }
+      // Only the stream parameter being rejected is retried; everything else
+      // is the caller's error to show (no token cost, no second attempt).
+      const streamRejected = (response.status === 400 || response.status === 422) && /stream/i.test(info.message ?? '');
+      if (streamRejected) return await nonStreaming();
+      throw new AiClientError(codeForStatus(response.status), info.message);
+    }
+    const contentType = (response as { headers?: { get?: (name: string) => string | null } }).headers?.get?.('content-type') ?? '';
+    if (!response.body || !/event-stream/i.test(contentType)) {
+      // Provider ignored the stream flag: parse the ordinary JSON body once.
+      let data: unknown;
+      try { data = await response.json(); } catch { throw new AiClientError('invalid-response'); }
+      // HTTP 200 with an error envelope is a failure, not an answer — same
+      // classification as completeChat, before parsing any text out of it.
+      const envelope = (data as { error?: unknown })?.error;
+      if (envelope !== undefined && envelope !== null) {
+        const info = envelopeInfo(envelope);
+        if (isRateLimitEnvelope(info)) {
+          throw new AiClientError(isUpstreamLimit(info) ? 'provider-busy' : 'rate-limited', info.message);
+        }
+        throw new AiClientError(codeForEnvelope(info), info.message);
+      }
+      const result = readChatResultSafely(data, anthropic);
+      const complete = result.text.trim();
+      if (!complete) {
+        throw new AiClientError(result.finishReason === 'length' ? 'truncated' : 'invalid-response');
+      }
+      emit(complete);
+      const length = result.finishReason === 'length';
+      return { text: complete, interrupted: length, finishReason: length ? 'length' : 'stop' };
+    }
+
+    reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    const state: { finishReason?: string; errorCode?: AiErrorCode; sawDone?: boolean; errorDetail?: string } = {};
+    let ended = false;
+    const handleBlock = (block: string): boolean => {
+      if (!consumeStreamEvent(eventPayload(block), anthropic, emit, state)) return false;
+      return true;
+    };
+    while (!ended) {
+      const chunk = await reader.read();
+      resetIdle();
+      if (chunk.done) {
+        // Flush any multibyte tail the streaming decoder held back, so a
+        // trailing block is processed whole below instead of truncated.
+        buffer += decoder.decode();
+        break;
+      }
+      buffer += decoder.decode(chunk.value, { stream: true });
+      for (;;) {
+        const boundary = eventBoundary(buffer);
+        if (boundary.index === -1) break;
+        const block = buffer.slice(0, boundary.index);
+        buffer = buffer.slice(boundary.index + boundary.length);
+        if (!handleBlock(block)) { ended = true; break; }
+      }
+      if (state.errorCode) ended = true;
+    }
+    if (!ended && buffer.trim()) handleBlock(buffer);
+    // Termination settlement, in order (AI-01): an explicit provider error
+    // first, then abrupt EOF (neither [DONE]/message_stop nor any
+    // finish_reason), then output-cap, then a clean stop. Empty or
+    // whitespace-only completions are failures, never a silent empty "stop"
+    // or a blank interrupted bubble.
+    finalizing = true;
+    const hasVisibleText = text.trim().length > 0;
+    if (state.errorCode) {
+      if (hasVisibleText) return partial('error', state.errorCode);
+      throw new AiClientError(state.errorCode, state.errorDetail);
+    }
+    if (!state.sawDone && !state.finishReason) {
+      if (hasVisibleText) return partial('error', 'unavailable');
+      throw new AiClientError('unavailable');
+    }
+    const length = state.finishReason === 'length' || state.finishReason === 'max_tokens';
+    if (length) {
+      if (hasVisibleText) return { text, interrupted: true, finishReason: 'length' };
+      throw new AiClientError('truncated');
+    }
+    if (!hasVisibleText) throw new AiClientError('invalid-response');
+    return { text, interrupted: false, finishReason: 'stop' };
+  } catch (error) {
+    const hasVisibleText = text.trim().length > 0;
+    if (error instanceof AiClientError) {
+      // Mid-stream envelope errors and pre-token HTTP failures share this
+      // catch: keep visible text when it exists, otherwise surface the real
+      // code (never convert terminal-settlement throws into partials).
+      if (hasVisibleText && !finalizing) return partial('error', error.code);
+      throw error;
+    }
+    if (controller.signal.aborted) {
+      const cancelled = Boolean(opts.signal?.aborted) && !timedOut;
+      const code: AiErrorCode = cancelled ? 'cancelled' : 'timeout';
+      if (hasVisibleText) return partial(cancelled ? 'cancelled' : 'error', code);
+      throw new AiClientError(code);
+    }
+    if (error instanceof TypeError) {
+      if (hasVisibleText) return partial('error', 'offline');
+      throw new AiClientError('offline');
+    }
+    if (hasVisibleText) return partial('error', 'unavailable');
+    throw new AiClientError('unavailable');
+  } finally {
+    clearTimeout(idleTimer);
+    opts.signal?.removeEventListener('abort', onAbort);
+    try { await reader?.cancel(); } catch { /* already closed */ }
+  }
+}
+
 
 /** Drops a leading BOM and, when the reply contains a ```json fence, returns
     the first fenced body that actually starts with JSON. Providers habitually

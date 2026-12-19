@@ -81,7 +81,9 @@ test('Back out of Review returns to the view it was opened from', async ({ page 
   await expect(page.getByRole('button', { name: 'Start Review Session' })).toBeVisible();
 
   await page.goBack();
-  await expect(page.locator('main > header h2')).toHaveText('Home');
+  // Phase 1: shell h2 gone; each screen's own h1 owns the title (the brand
+  // h1 in the desktop rail is a second level-1 heading there, so name it).
+  await expect(page.locator('main h1').first()).toBeVisible();
   await expect(page.getByRole('button', { name: 'Start Review Session' })).toHaveCount(0);
 
   // Vocabulary → Review → Back → Vocabulary (the previous view, never Home).
@@ -92,7 +94,7 @@ test('Back out of Review returns to the view it was opened from', async ({ page 
   await expect(page.getByRole('button', { name: 'Start Review Session' })).toBeVisible();
 
   await pressBack(page);
-  await expect(page.locator('main > header h2')).toHaveText('Vocabulary');
+  await expect(page.getByRole('heading', { name: 'Vocabulary', level: 1 })).toBeVisible();
   await expect(page.locator('[data-slot="vocab-row"]')).toHaveCount(3);
   await expect(page.getByRole('button', { name: 'Start Review Session' })).toHaveCount(0);
 });
@@ -112,7 +114,7 @@ test('Back during a live session leaves Review without grading or advancing the 
   // re-mounted the chrome around a still-live session and shrank the card).
   await pressBack(page);
   await expect(session).toHaveCount(0);
-  await expect(page.locator('main > header')).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Vocabulary', level: 1 })).toBeVisible();
   await expect(page.locator('[data-slot="vocab-row"]')).toHaveCount(3);
   await expect(page.getByRole('button', { name: 'Start Review Session' })).toHaveCount(0);
 
@@ -189,7 +191,21 @@ test('the swipe affordance is an icon only, kept off the vocabulary', async ({ p
   await expect(correct.locator('svg')).toHaveCount(1);
 
   // The icon sits below the word — it never competes with the vocabulary text.
-  const wordBox = (await card.locator('h2').boundingBox())!;
+  // Both faces stay mounted since the D4 deck change (the non-facing face is
+  // aria-hidden), so read the FACING face's heading rect via evaluate.
+  const wordBox = await card.evaluate((wrap) => {
+    const h2s = [...wrap.querySelectorAll('h2')];
+    const facing = h2s.find((h) => {
+      let el: HTMLElement | null = h;
+      while (el && el !== wrap) {
+        if (el.getAttribute('aria-hidden') === 'true') return false;
+        el = el.parentElement;
+      }
+      return true;
+    }) ?? h2s[0];
+    const r = facing?.getBoundingClientRect();
+    return r ? { x: r.x, y: r.y, width: r.width, height: r.height } : null;
+  }) as { x: number; y: number; width: number; height: number };
   const iconBox = (await correct.locator('svg').boundingBox())!;
   const overlaps =
     iconBox.x < wordBox.x + wordBox.width &&
@@ -204,4 +220,26 @@ test('the swipe affordance is an icon only, kept off the vocabulary', async ({ p
   await expect(incorrect).toHaveCSS('opacity', '1');
   await expect(incorrect.locator('svg')).toHaveCount(1);
   expect(await incorrect.evaluate((el) => el.textContent ?? '')).toBe('');
+});
+
+test('unified practice copy: every platform shows the one merged disclaimer', async ({ page }) => {
+  await page.goto('/');
+  await clickNav(page, /^Review/);
+  await expect(page.getByRole('button', { name: 'Start Review Session' })).toBeVisible();
+
+  // Collapsed disclosure below the settings; the prior platform-split copy
+  // (review.practiceDescription) is retired on every platform (Decision 2).
+  await page.getByRole('button', { name: /Practice with AI/ }).click();
+  await expect(page.getByText('Practice only. Does not affect review progress, XP or streak.')).toBeVisible();
+  await expect(page.getByText('Short vocabulary practice. This does not change your review progress.')).toHaveCount(0);
+});
+
+test('unified practice copy: Android bridge shows the same single disclaimer', async ({ page }) => {
+  await page.addInitScript(() => { (window as unknown as { androidBridge: object }).androidBridge = {}; });
+  await page.goto('/');
+  await clickNav(page, /^Review/);
+  await expect(page.getByRole('button', { name: 'Start Review Session' }).first()).toBeVisible();
+  await page.getByRole('button', { name: /Practice with AI/ }).click();
+  await expect(page.getByText('Practice only. Does not affect review progress, XP or streak.')).toBeVisible();
+  await expect(page.getByText('Short vocabulary practice. This does not change your review progress.')).toHaveCount(0);
 });

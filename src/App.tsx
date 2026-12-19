@@ -12,8 +12,8 @@ import {
   Home as HomeIcon,
   Menu,
   Moon,
-  Sun,
-  Search
+  Search,
+  Sun
 } from 'lucide-react';
 import { Button } from './components/ui/button';
 import { ScrollArea } from './components/ui/scroll-area';
@@ -21,13 +21,14 @@ import { cn } from './lib/utils';
 import { downloadBackup, getLastBackupTime } from './lib/backup';
 import { subscribeGamificationNotifications } from './lib/gamification';
 import { isDesktop } from './lib/storage';
-import { isDue } from './lib/srs';
-import { parentWordKeys } from './lib/vocab';
+import { isNativeAndroid } from './lib/platform';
+import { selectReviewQueue } from './lib/reviewQueue';
 import { motion, AnimatePresence } from 'motion/react';
 import { App as NativeApp } from '@capacitor/app';
 import { Capacitor } from '@capacitor/core';
 
-// Chat button — floating action button for the upcoming chat feature.
+// Brikky launcher — one in-flow shell entry per breakpoint (sidebar footer
+// on desktop, top-bar icon on mobile); never floating (F3/F4).
 import ChatButton from './components/ChatButton';
 import { LocaleProvider } from './components/LocaleProvider';
 import { useTranslation } from 'react-i18next';
@@ -80,12 +81,36 @@ function GamificationToaster() {
   return null;
 }
 
+/**
+ * Bridges desktop external-sync notices (Batch C) to the toast layer:
+ * AppContext lives above ToastProvider, so it dispatches a window event
+ * with a locale key instead of calling useToast directly. Messages are
+ * fixed copy only — never file paths or error details.
+ */
+function ExternalSyncToaster() {
+  const { addToast } = useToast();
+  const { t } = useTranslation();
+  useEffect(() => {
+    const onSyncToast = (event: Event) => {
+      const key = (event as CustomEvent<{ key?: string }>).detail?.key;
+      if (key === 'toasts.externalUpdate' || key === 'toasts.externalSyncPaused') {
+        addToast(t(key), key === 'toasts.externalSyncPaused' ? 'info' : 'success');
+      }
+    };
+    window.addEventListener('briklet:external-sync-toast', onSyncToast);
+    return () => window.removeEventListener('briklet:external-sync-toast', onSyncToast);
+  }, [addToast, t]);
+  return null;
+}
+
 function ToastProvider({ children }: { children: React.ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([]);
 
   const addToast = useCallback((message: string, type: Toast['type'] = 'success') => {
     const id = Math.random().toString(36).slice(2);
-    setToasts(prev => [...prev, { id, message, type }]);
+    // One toast at a time (§9.8) — a new message replaces the previous one;
+    // its id-keyed timeout below then only ever clears itself.
+    setToasts([{ id, message, type }]);
     setTimeout(() => {
       setToasts(prev => prev.filter(t => t.id !== id));
     }, 3000);
@@ -94,22 +119,27 @@ function ToastProvider({ children }: { children: React.ReactNode }) {
   return (
     <ToastContext.Provider value={{ addToast }}>
       <GamificationToaster />
+      <ExternalSyncToaster />
       {children}
-      {/* Toast Container */}
-      <div className="fixed bottom-6 right-6 z-[100] flex flex-col gap-2">
+      {/* Toast container (§9.8): below the mobile top bar on phones so a
+          toast never covers the bottom dock or primary actions; bottom-right
+          on md+ as before. Display-only (no controls), so it never intercepts
+          touches: in the immersive paged reader an achievement toast over
+          the first line would otherwise swallow the next word's long-press. */}
+      <div className="pointer-events-none fixed top-[calc(4rem+var(--app-safe-top)+0.5rem)] inset-x-4 md:top-auto md:inset-x-auto md:bottom-6 md:right-6 z-[100] flex flex-col gap-2">
         <AnimatePresence>
           {toasts.map(toast => (
             <motion.div
               key={toast.id}
+              role={toast.type === 'error' ? 'alert' : 'status'}
               initial={{ opacity: 0, y: 20, scale: 0.95 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: -10, scale: 0.95 }}
               className={cn(
-                "brick-shadow-sm px-4 py-3 rounded-control border border-hairline",
+                "brick-shadow-sm px-4 py-3 rounded-control border border-border",
                 "bg-background text-foreground text-sm font-medium",
-                toast.type === 'success' && "border-green-500/30",
-                toast.type === 'error' && "border-red-500/30",
-                toast.type === 'info' && "border-primary/30"
+                toast.type === 'error' && "border-destructive/40",
+                toast.type === 'info' && "border-primary/40"
               )}
             >
               {toast.message}
@@ -135,22 +165,20 @@ interface CommandPaletteProps {
 // open (a word whose dueAt passes appears without any interaction). Each badge
 // is its own component, so the tick only re-renders the badge, not the app.
 function useDueCount(): number {
-  const { vocabulary, settings } = useApp();
+  const { vocabulary, settings, preferences, languages } = useApp();
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const t = window.setInterval(() => setNow(Date.now()), 60_000);
     return () => window.clearInterval(t);
   }, []);
-  return useMemo(() => {
-    // Same definition as Review's Deck Stats "Due Now" — including the
-    // hide-parent-words exclusion, so the badge always matches the deck.
-    const parents = settings.hideParentWords ? parentWordKeys(vocabulary) : null;
-    return Object.values(vocabulary).filter(w =>
-      w.status !== 'ignore' &&
-      isDue(w, now) &&
-      (!parents || !parents.has(`${w.word.toLowerCase()}_${w.language}`)),
-    ).length;
-  }, [vocabulary, now, settings.hideParentWords]);
+  return useMemo(
+    // The one shared selector (BRK-02): filtered due count under the
+    // persisted review language/status + per-language policies, so the
+    // badge always matches the Review hero and session deck. The 99+ cap
+    // is visual only (DueBadge); aria-labels carry the full count.
+    () => selectReviewQueue({ vocabulary, settings, preferences, languages, now }).counts.due,
+    [vocabulary, settings, preferences, languages, now],
+  );
 }
 
 // Due badge — hidden while the count is 0. Compact navigation anchors it to
@@ -279,8 +307,8 @@ function CommandPalette({ open, onClose, onNavigate, onOpenText }: CommandPalett
                     }}
                   >
                     <BookOpen className="h-4 w-4 text-muted-foreground" />
-                    <div className="flex-1 min-w-0">
-                      <p className="font-medium truncate">{text.title}</p>
+                    <div className="flex-1 min-w-0 text-start">
+                      <p className="font-medium truncate"><bdi dir="auto">{text.title}</bdi></p>
                       <p className="text-xs text-muted-foreground truncate">{text.content.substring(0, 50)}...</p>
                     </div>
                   </button>
@@ -350,7 +378,7 @@ function AppContent() {
   const [libraryAction, setLibraryAction] = useState<'add' | 'import' | null>(null);
   const contentViewportRef = useRef<HTMLDivElement>(null);
   const { theme, setTheme } = useTheme();
-  const { texts, vocabulary, languages, settings, gamification, updateSettings } = useApp();
+  const { texts, vocabulary, languages, settings, gamification, readingProgress, updateSettings } = useApp();
   const { addToast } = useToast();
   const { t } = useTranslation();
   const dueCount = useDueCount();
@@ -370,8 +398,19 @@ function AppContent() {
   const historyWritableRef = useRef(true);
   // Live state read inside the native listener (registered exactly once, so it
   // cannot close over a stale render).
-  const backContextRef = useRef({ isCommandOpen });
-  backContextRef.current = { isCommandOpen };
+  const backContextRef = useRef({ isCommandOpen, isReviewSessionActive });
+  backContextRef.current = { isCommandOpen, isReviewSessionActive };
+
+  // Reader exit capture (data13 #3 follow-up): ReadingView registers a
+  // capture-only callback here while mounted. Every back path that LEAVES
+  // the reader — its own Back button and Android hardware Back (both via
+  // goBack below) and browser-History Back (handlePopState) — invokes it
+  // BEFORE navigating away, while the reader DOM is still connected.
+  // Passive unmount cleanups run after detach and can only fall back to
+  // the stale debounced position, which is exactly the rapid-exit loss
+  // this closes. Null whenever no reader is mounted (registration is
+  // cleared on unmount), so non-reader navigation never captures.
+  const readerExitCaptureRef = useRef<(() => void) | null>(null);
 
   // The one and only place a view actually changes: it also expires the
   // one-shot Home actions when the user leaves the page they target, so a
@@ -420,6 +459,14 @@ function AppContent() {
   // transform behind.
   const goBack = useCallback(() => {
     if (trailIndexRef.current <= 0) return;
+    // Capture the reader position first, while still connected (see
+    // readerExitCaptureRef). goBack is the funnel for the reader's own
+    // Back button and for Android hardware Back (handleHardwareBack only
+    // reaches this after its palette → overlay → review-session priority
+    // checks, so those presses still never capture or navigate).
+    // Re-capturing after exitWithSave is a write-free no-op:
+    // saveReadingProgress dedupes an unchanged position.
+    readerExitCaptureRef.current?.();
     trailIndexRef.current -= 1;
     navigate(viewTrailRef.current[trailIndexRef.current]);
     if (historyWritableRef.current) window.history.back();
@@ -435,6 +482,15 @@ function AppContent() {
       // An entry we did not create (the user walked out of the app): leave it
       // to the browser.
       if (!entry?.brikletView || typeof entry.brikletIndex !== 'number') return;
+      // Browser-initiated Back/Forward: capture the reader BEFORE
+      // navigate() detaches it. The echo of our own goBack() arrives with
+      // the index already decremented (=== trailIndexRef.current) and
+      // must neither capture nor navigate a second time — goBack already
+      // did both. Forward entries capture into a null ref (no reader is
+      // mounted while travelling forward into one), so they are no-ops.
+      if (entry.brikletIndex !== trailIndexRef.current) {
+        readerExitCaptureRef.current?.();
+      }
       trailIndexRef.current = entry.brikletIndex;
       navigate(entry.brikletView);
     };
@@ -471,13 +527,34 @@ function AppContent() {
     // A modal owns the press: dismiss it rather than navigating (or exiting)
     // out from under it. Base UI listens for Escape on the document, so a
     // bubbling Escape from the overlay dismisses it.
-    const overlay = document.querySelector<HTMLElement>('[role="dialog"], [data-slot="word-status-arc"]');
+    const overlay = document.querySelector<HTMLElement>('[role="dialog"]:not([data-closed]), [data-slot="word-status-arc"]');
     if (overlay) {
       overlay.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
       return;
     }
 
+    // BRK-01: an active reading selection owns the press next — the shared
+    // selection hook listens for this event and clears the selection; only
+    // the following Back walks the view trail.
+    const selectionBar = document.querySelector<HTMLElement>('[data-slot="word-selection-bar"]');
+    if (selectionBar) {
+      window.dispatchEvent(new CustomEvent('briklet:hardware-back'));
+      return;
+    }
+
+    // An active review session owns the press next: ReviewView listens for
+    // this event and stops the session, returning to its setup screen. Only
+    // the following Back walks the view trail. (Android only in practice —
+    // this handler is registered solely on native platforms below.)
+    if (isNativeAndroid && backContextRef.current.isReviewSessionActive) {
+      window.dispatchEvent(new CustomEvent('briklet:hardware-back'));
+      return;
+    }
+
     if (trailIndexRef.current > 0) {
+      // goBack captures the reader position before navigating (see
+      // readerExitCaptureRef) — hardware Back leaves exactly like the
+      // reader's own Back button, never via the detached-DOM safety net.
       goBack();
       return;
     }
@@ -520,11 +597,12 @@ function AppContent() {
   // debounced 8s after the last change so it never interrupts you.
   // Desktop (macOS): skipped — the data folder itself is the backup and
   // browser-style downloads don't work inside the WKWebView shell.
+  // Android: skipped — a background timer must never open a share sheet.
   // readingProgress is deliberately NOT in the deps: it changes on every
   // scroll save and would keep resetting the 8s timer; the captured value may
-  // be slightly stale, which is harmless — import never restores positions.
+  // be slightly stale, which is harmless for a daily snapshot.
   useEffect(() => {
-    if (isDesktop()) return;
+    if (isDesktop() || isNativeAndroid) return;
     const hasData = texts.length > 0 || Object.keys(vocabulary).length > 0;
     if (!hasData) return;
 
@@ -532,7 +610,7 @@ function AppContent() {
     if (Date.now() - getLastBackupTime() < DAY_MS) return;
 
     const timer = setTimeout(() => {
-      downloadBackup({ texts, vocabulary, languages, settings, gamification });
+      downloadBackup({ texts, vocabulary, languages, settings, gamification, readingProgress });
       addToast(t('toasts.dailyBackup'), 'info');
     }, 8000);
 
@@ -567,6 +645,7 @@ function AppContent() {
               go('review');
             }}
             onViewAll={() => go('library')}
+            onViewStats={() => go('stats')}
             onAddText={() => {
               setLibraryAction('add');
               go('library');
@@ -588,7 +667,7 @@ function AppContent() {
         );
       case 'reading':
         return openText ? (
-          <ReadingView onConfigureAi={() => go('settings')} textId={openText.id} onBack={goBack} />
+          <ReadingView onConfigureAi={() => go('settings')} textId={openText.id} onBack={goBack} captureOnExitRef={readerExitCaptureRef} />
         ) : (
           <LibraryView onOpenText={handleOpenText} onConfigureAi={() => go('settings')} />
         );
@@ -600,6 +679,8 @@ function AppContent() {
             autoStartKey={reviewAutoStartKey}
             onReviewingChange={setIsReviewSessionActive}
             onConfigureAi={() => go('settings')}
+            onOpenText={handleOpenText}
+            onOpenLibrary={() => go('library')}
           />
         );
       case 'stats':
@@ -610,7 +691,13 @@ function AppContent() {
   };
 
   const toggleTheme = () => {
-    setTheme(theme === 'dark' ? 'light' : 'dark');
+    const isDark =
+      theme === 'dark' ||
+      (theme === 'system' &&
+        typeof window !== 'undefined' &&
+        (document.documentElement.classList.contains('dark') ||
+          window.matchMedia('(prefers-color-scheme: dark)').matches));
+    setTheme(isDark ? 'light' : 'dark');
   };
 
   return (
@@ -636,7 +723,7 @@ function AppContent() {
             type="button"
             onClick={() => go('home')}
             className={cn(
-              "group p-6 flex items-center gap-3 border-b border-hairline w-full cursor-pointer text-left select-none",
+              "group app-sidebar-brand px-6 flex items-center gap-3 border-b border-hairline w-full cursor-pointer text-left select-none",
               settings.sidebarCollapsed && "md:justify-center md:px-0"
             )}
             aria-label={t('app.goHome')}
@@ -654,7 +741,7 @@ function AppContent() {
             </span>
             <span className={cn("flex min-w-0 flex-col", settings.sidebarCollapsed && "md:hidden")}>
               <h1 className="font-heading text-xl font-black uppercase leading-none tracking-tight">Briklet</h1>
-              <span className="mt-1 font-mono text-[8px] font-bold uppercase tracking-[0.3em] text-primary/80">{t('app.tagline')}</span>
+              <span className="mt-1 font-mono text-[8px] font-bold uppercase tracking-[0.3em] text-primary-text">{t('app.tagline')}</span>
             </span>
           </button>
 
@@ -688,15 +775,19 @@ function AppContent() {
             </nav>
           </ScrollArea>
 
-          <div className={cn("border-t border-hairline p-4", settings.sidebarCollapsed && "md:hidden")}>
-            <div className="flex items-center justify-between rounded-control border border-hairline bg-muted/40 px-3 py-2">
-              <div className="flex flex-col">
-                <span className="font-mono text-[7px] font-bold uppercase tracking-widest text-muted-foreground">{t('app.core')}</span>
-                <span className="font-mono text-[9px] font-bold uppercase tracking-wider text-primary">v1.0.0</span>
-              </div>
-              <span className="h-2 w-2 rounded-full bg-green-500" aria-hidden="true" />
+          {/* The one desktop Brikky entry (DESIGN §8.4 sidebar footer). Hidden
+              on focused surfaces: the reader owns its own contextual entry.
+              The version chip moved to Settings > About. */}
+          {!isFocusedSurface && !settings.sidebarCollapsed && (
+            <div className="border-t border-hairline p-3">
+              <ChatButton showLabel onConfigure={() => go('settings')} />
             </div>
-          </div>
+          )}
+          {!isFocusedSurface && settings.sidebarCollapsed && (
+            <div className="hidden border-t border-hairline p-2 md:flex md:justify-center">
+              <ChatButton onConfigure={() => go('settings')} />
+            </div>
+          )}
         </div>
       </aside>
 
@@ -716,10 +807,8 @@ function AppContent() {
             >
               <Menu className="h-5 w-5" />
             </Button>
-            <span className="hidden h-2 w-2 shrink-0 rounded-full bg-primary animate-pulse md:inline-block" aria-hidden="true" />
-            <h2 className="font-heading text-xs font-bold text-foreground/80 uppercase tracking-wider">
-              {navItems.find(i => i.id === currentView)?.label || t('nav.reading')}
-            </h2>
+            {/* No shell page title on any width (F1): PageHeader owns the
+                single visible title per screen. */}
           </div>
           
           <div className="flex items-center gap-2">
@@ -734,6 +823,14 @@ function AppContent() {
               <kbd className="text-[10px] bg-muted px-1.5 py-0.5 rounded ml-4">⌘K</kbd>
             </Button>
 
+            {/* Brikky — mobile shell entry only (desktop uses the sidebar
+                footer entry above, so exactly one shell entry per breakpoint).
+                Ordinary screens only: this header never renders on focused
+                reader/review surfaces. */}
+            <span className="md:hidden">
+              <ChatButton onConfigure={() => go('settings')} />
+            </span>
+
             {/* Settings — mobile only (the bottom bar carries the five main
                 destinations; Settings lives in the header as a gear) */}
             <Button
@@ -747,15 +844,16 @@ function AppContent() {
             </Button>
 
             {/* Theme Toggle */}
-            <Button 
-              variant="ghost" 
+            <Button
+              variant="ghost"
               size="icon"
               onClick={toggleTheme}
-              className="h-11 w-11 md:h-9 md:w-9"
+              className="relative h-11 w-11 md:h-10 md:w-10"
+              aria-label={t('app.toggleTheme')}
+              title={t('app.toggleTheme')}
             >
-              <Sun className="h-4 w-4 rotate-0 scale-100 transition-all dark:-rotate-90 dark:scale-0" />
-              <Moon className="absolute h-4 w-4 rotate-90 scale-0 transition-all dark:rotate-0 dark:scale-100" />
-              <span className="sr-only">{t('app.toggleTheme')}</span>
+              <Sun className="h-4 w-4 rotate-0 scale-100 transition-all dark:-rotate-90 dark:scale-0" aria-hidden="true" />
+              <Moon className="absolute h-4 w-4 rotate-90 scale-0 transition-all dark:rotate-0 dark:scale-100" aria-hidden="true" />
             </Button>
           </div>
         </header>}
@@ -787,15 +885,11 @@ function AppContent() {
         </div>
       </main>
 
-      {/* Floating chat button — outside the focused reader/review surface so
-          it stays reachable from every non-focused view. */}
-      {!isFocusedSurface && <ChatButton onConfigure={() => go('settings')} />}
-
       {/* Mobile bottom tab bar — replaces the left drawer below md. The five
           main destinations (Settings lives in the header); hidden while
           reading, since the reader is a focused surface with its own Back. */}
       {!isFocusedSurface && (
-      <nav className="app-bottom-bar md:hidden fixed z-40 rounded-[28px] border border-hairline bg-card brick-shadow-lg">
+      <nav data-native-android={isNativeAndroid ? 'true' : undefined} className="app-bottom-bar md:hidden fixed z-40 rounded-[20px] border border-hairline bg-card brick-shadow-lg">
         <div className="grid grid-cols-5 gap-0.5 p-1.5">
           {mobileNavItems.map(item => {
             const active = currentView === item.id;
@@ -809,14 +903,15 @@ function AppContent() {
                 aria-current={active ? 'page' : undefined}
                 onClick={() => go(item.id as View)}
                 className={cn(
-                  "relative flex min-h-[60px] touch-manipulation flex-col items-center justify-center gap-1 rounded-[22px] px-0.5 py-1.5 text-[11px] font-medium transition-[transform,color,background-color,box-shadow] duration-200 select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary/60 active:scale-[0.96]",
+                  "relative flex min-h-[56px] touch-manipulation flex-col items-center justify-center gap-1 rounded-xl px-0.5 py-1.5 text-[11px] font-medium transition-[transform,color,background-color,box-shadow] duration-200 select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary/60 active:scale-[0.96]",
                   active
-                    ? "-translate-y-1 border border-hairline bg-muted text-primary brick-shadow-sm"
+                    ? "text-foreground"
                     : "text-muted-foreground hover:bg-background/35 hover:text-foreground",
                 )}
               >
+                {active && <span aria-hidden className="pointer-events-none absolute top-0 inset-x-3 h-[2px] rounded-full bg-primary" />}
                 <span className="relative">
-                  <item.icon className="h-5 w-5" />
+                  <item.icon className={cn("h-[22px] w-[22px]", active && "text-primary")} />
                   {item.id === 'review' && <DueBadge count={dueCount} placement="icon" />}
                 </span>
                 <span className="leading-none">{item.label}</span>

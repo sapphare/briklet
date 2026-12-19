@@ -105,7 +105,7 @@ export default function AiModelPicker({ onManualEntry }: { onManualEntry: () => 
         type="button"
         variant="outline"
         title={value || undefined}
-        className="h-11 w-full min-w-0 justify-between gap-2 rounded-control border-input bg-transparent px-3 text-left font-normal focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 dark:bg-input/30"
+        className="h-12 min-h-11 w-full min-w-0 justify-between gap-2 rounded-control border-input bg-transparent px-3 text-left font-normal focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background sm:h-10 dark:bg-input/30"
         aria-label={t('chooseModel')}
         aria-labelledby="ai-model-label"
       >
@@ -160,7 +160,7 @@ export default function AiModelPicker({ onManualEntry }: { onManualEntry: () => 
                           {model.name !== model.id && <span className="block truncate font-mono text-[10px] text-muted-foreground">{model.id}</span>}
                         </span>
                         {isPinned && <span className="shrink-0 rounded-pill border border-hairline bg-muted px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-muted-foreground">{t('currentModel')}</span>}
-                        {model.pricingFree && <span className="shrink-0 rounded-pill border border-primary/30 bg-primary/10 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-primary">{t('freeBadge')}</span>}
+                        {model.pricingFree && <span className="shrink-0 rounded-pill border border-primary/30 bg-primary/10 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-primary-text">{t('freeBadge')}</span>}
                         {selected && <Check className="size-4 shrink-0 text-primary" aria-hidden="true" />}
                       </button>
                     </li>;
@@ -170,7 +170,7 @@ export default function AiModelPicker({ onManualEntry }: { onManualEntry: () => 
         <button
           type="button"
           onClick={() => { close(); onManualEntry(); }}
-          className="self-start text-xs font-semibold text-primary underline-offset-2 hover:underline"
+          className="self-start text-xs font-semibold text-primary-text underline-offset-2 hover:underline"
         >
           {t('manualEntry')}
         </button>

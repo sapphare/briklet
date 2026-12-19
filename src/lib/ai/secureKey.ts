@@ -68,20 +68,78 @@ export function aiKeyFormatError(key: string): 'empty' | 'whitespace' | 'short' 
   return null;
 }
 
+/** Session caches read by the shared readiness service (§12): a key-presence
+    lookup and a generation counter. The counter is part of every cached
+    readiness verdict, so writing or removing a key can never reuse a check
+    made against the previous key. Nothing here ever holds the key itself. */
+const keyPresence = new Map<Provider, boolean>();
+const keyVersions = new Map<Provider, number>();
+
+function bumpKeyVersion(provider: Provider): void {
+  keyVersions.set(provider, (keyVersions.get(provider) ?? 0) + 1);
+}
+
+/** Live key-change broadcast (P2-1): successful writes/removals notify
+    subscribers (the readiness service invalidates its cached probes) so
+    mounted dialogs and Settings update immediately instead of keeping a
+    stale verdict for a key that no longer exists. Failed writes/deletes
+    never notify. React-free; listeners are snapshotted and throws isolated. */
+const keyChangeListeners = new Set<(provider: Provider) => void>();
+
+export function subscribeAiKeyChange(listener: (provider: Provider) => void): () => void {
+  keyChangeListeners.add(listener);
+  return () => { keyChangeListeners.delete(listener); };
+}
+
+function notifyAiKeyChange(provider: Provider): void {
+  for (const listener of [...keyChangeListeners]) {
+    try { listener(provider); } catch { /* a broken listener must not fail the write */ }
+  }
+}
+
+/** Monotonic per-provider key generation; changes on every save/remove. */
+export function aiKeyVersion(provider: Provider): number {
+  return keyVersions.get(provider) ?? 0;
+}
+
+/** Cached "is a key stored" answer. One storage read per provider per key
+    generation, so mounting several AI dialogs does not repeat the lookup. */
+export async function getAiKeyPresence(provider: Provider): Promise<boolean> {
+  const cached = keyPresence.get(provider);
+  if (cached !== undefined) return cached;
+  const key = await getAiKey(provider);
+  const present = !!key;
+  keyPresence.set(provider, present);
+  return present;
+}
+
+/** Test hook: forget presence/versions so suites start from a clean slate.
+    `keyChangeListeners` intentionally survives: the readiness module's
+    module-level subscription must keep working across test resets. */
+export function resetAiKeyStateForTests(): void {
+  keyPresence.clear();
+  keyVersions.clear();
+}
+
 export async function setAiKey(provider: Provider, key: string, webSessionOptIn = false): Promise<void> {
   const trimmed = key.trim();
   const formatError = aiKeyFormatError(trimmed);
   if (formatError) throw new Error(`invalid-key:${formatError}`);
+  // Presence/version change only after the write succeeds: a failed or
+  // opt-in-refused save must not make readiness claim a key exists.
+  const markWritten = () => { keyPresence.set(provider, true); bumpKeyVersion(provider); notifyAiKeyChange(provider); };
   let api = desktopApi();
   if (!api) { await waitForDesktopBridge(); api = desktopApi(); }
-  if (api) { await api.set_ai_key(provider, trimmed); invalidateTranslationCache(); return; }
+  if (api) { await api.set_ai_key(provider, trimmed); markWritten(); invalidateTranslationCache(); return; }
   if (Capacitor.getPlatform() === 'android') {
     await androidStore.set({ key: prefix + provider, value: trimmed });
+    markWritten();
     invalidateTranslationCache();
     return;
   }
   if (!webSessionOptIn) throw new Error('web-opt-in-required');
   sessionStorage.setItem(prefix + provider, trimmed);
+  markWritten();
   invalidateTranslationCache();
 }
 
@@ -100,9 +158,16 @@ export async function getAiKey(provider: Provider): Promise<string | null> {
 export async function deleteAiKey(provider: Provider): Promise<void> {
   let api = desktopApi();
   if (!api) { await waitForDesktopBridge(); api = desktopApi(); }
-  // A removed key must not leave answers behind that were produced with it.
-  invalidateTranslationCache();
-  if (api) return api.delete_ai_key(provider);
-  if (Capacitor.getPlatform() === 'android') return androidStore.remove({ key: prefix + provider });
+  // Presence/generation change only after removal succeeds: a failed delete
+  // must leave readiness reporting the key that is still stored (§F7).
+  const markDeleted = () => {
+    keyPresence.set(provider, false);
+    bumpKeyVersion(provider);
+    invalidateTranslationCache();
+    notifyAiKeyChange(provider);
+  };
+  if (api) return api.delete_ai_key(provider).then(markDeleted);
+  if (Capacitor.getPlatform() === 'android') return androidStore.remove({ key: prefix + provider }).then(markDeleted);
   sessionStorage.removeItem(prefix + provider);
+  markDeleted();
 }

@@ -59,9 +59,14 @@ assert(greetingFor(atHour(3)) === 'night', '3am → night');
   });
   assert(d.continueReading?.text.id === 'b', 'newest opened text wins continue reading');
   assert(d.recent[0].text.id === 'b' && d.recent[1].text.id === 'a', 'recent sorted newest first');
+  // Reading position rides along separately from vocabulary coverage.
+  assert(d.continueReading?.reading?.chapterIndex === -1 && d.continueReading?.reading?.scrollTop === 20,
+    'continue reading carries its saved readingProgress entry');
+  assert(d.recent[0].reading?.updatedAt === NOW && d.recent[1].reading?.scrollTop === 10,
+    'recent entries carry their saved readingProgress entries');
 }
 
-// --- completed texts are excluded from continue reading ---------------------
+// --- completed texts still take continue reading when newest (data13 #3) ---
 {
   // 4 unique words, all annotated (non-ignored) → 100%.
   const done = text('a', 'Done', 'alpha beta gamma delta');
@@ -77,8 +82,13 @@ assert(greetingFor(atHour(3)) === 'night', '3am → night');
       b: { chapterIndex: -1, scrollTop: 20, updatedAt: NOW - 500 },
     },
   });
-  assert(d.continueReading?.text.id === 'b', 'completed text skipped — unfinished text takes the slot');
-  assert(d.continueReading.progress === 0, 'unfinished text reports its own progress (0 here)');
+  // data13 #3: coverage never gates the slot — the newest opened text wins
+  // even at 100% (progress rides along as a label).
+  assert(d.continueReading?.text.id === 'a', 'newest opened wins even when completed');
+  assert(d.continueReading.progress === 100, 'completed text reports its own progress (100 here)');
+  assert(d.continueReading?.reading?.updatedAt === NOW, 'continue reading position is the newest entry');
+  assert(d.recent[0].text.id === 'a' && d.recent[0].reading?.updatedAt === NOW,
+    'completed text still appears in recent with its reading position');
 }
 
 // --- no recent reading ------------------------------------------------------
@@ -88,7 +98,7 @@ assert(greetingFor(atHour(3)) === 'night', '3am → night');
   assert(d.recent.length === 0, 'text exists but never opened → no recent');
 }
 
-// --- everything finished → no continue reading ------------------------------
+// --- everything finished → newest still continues ---------------------------
 {
   const d = home({
     texts: [text('a', 'Done', 'alpha beta gamma delta')],
@@ -98,7 +108,8 @@ assert(greetingFor(atHour(3)) === 'night', '3am → night');
     ),
     readingProgress: { a: { chapterIndex: -1, scrollTop: 10, updatedAt: NOW } },
   });
-  assert(d.continueReading === null, 'only completed texts → no continue reading');
+  assert(d.continueReading?.text.id === 'a', 'only completed texts → newest still continues');
+  assert(d.continueReading.progress === 100, 'continue reports 100% coverage as a label');
   assert(d.recent.length === 1, 'completed texts still count as recently opened');
 }
 
@@ -139,7 +150,33 @@ assert(greetingFor(atHour(3)) === 'night', '3am → night');
   assert(d.dueCount === 2, 'due count = never-reviewed + past-due, excludes ignored and future');
 }
 
-// --- vocabulary counts (total includes ignored, like Review Deck Stats) -----
+// --- due count via the shared selector (BRK-02: filters + policies) ---------
+{
+  const family = vocab(
+    word('base', 'en', 'learning-1'),
+    word('form', 'en', 'learning-1', { parentId: 'base-en', parentWord: 'base' }),
+    word('wort', 'de', 'learning-1'),
+  );
+  const both = home({ vocabulary: family });
+  assert(both.dueCount === 3, 'home due defaults to all languages/statuses under both policy');
+  const formsOnly = home({
+    vocabulary: family,
+    settings: { reviewPolicyByLanguage: { en: 'forms-only', de: 'both' } },
+  });
+  assert(formsOnly.dueCount === 2, 'home due excludes the parent under forms-only (form + de word remain)');
+  const parentsOnly = home({
+    vocabulary: family,
+    settings: { reviewPolicyByLanguage: { en: 'parents-only', de: 'both' } },
+  });
+  assert(parentsOnly.dueCount === 2, 'home due excludes the linked form under parents-only');
+  const germanOnly = home({
+    vocabulary: family,
+    preferences: { reviewLanguage: 'de', reviewStatus: 'all', reviewDueOnly: true, reviewSessionLimit: 20 },
+  });
+  assert(germanOnly.dueCount === 1, 'home due follows the persisted review language filter');
+}
+
+// --- vocabulary counts (shared definition: totals EXCLUDE ignored, data13 #1) -
 {
   const d = home({
     vocabulary: vocab(
@@ -150,7 +187,7 @@ assert(greetingFor(atHour(3)) === 'night', '3am → night');
       word('e', 'en', 'ignore'),
     ),
   });
-  assert(d.totalWords === 5, 'total words counts everything incl. ignored');
+  assert(d.totalWords === 4, 'total words excludes ignored records (shared Home/Vocab/Stats definition)');
   assert(d.learningCount === 2, 'learning counts the learning ladder');
   assert(d.knownCount === 1, 'known counts known only');
 }
@@ -163,6 +200,16 @@ assert(greetingFor(atHour(3)) === 'night', '3am → night');
   });
   assert(d.continueReading.langName === 'German', 'language id resolved to display name');
   assert(d.recent[0].langName === 'German', 'recent resolves language name');
+}
+
+// --- reading position passthrough (chapter/anchor inputs for the view) -------
+{
+  const d = home({
+    texts: [text('a', 'Anchored', 'alpha beta gamma')],
+    readingProgress: { a: { chapterIndex: -1, scrollTop: 0, anchor: 12, updatedAt: NOW } },
+  });
+  assert(d.continueReading?.reading?.anchor === 12, 'anchor reading position passes through untouched');
+  assert(d.recent[0].reading?.anchor === 12, 'recent anchor passes through untouched');
 }
 
 // --- progress: phrase coverage + ignored words COUNT -------------------------

@@ -9,18 +9,21 @@ import { Input } from './ui/input';
 import { Label } from './ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select';
 import { Textarea } from './ui/textarea';
-import { AiClientError } from '../lib/ai/aiClient';
 import { getAiKey } from '../lib/ai/secureKey';
+import { useAiReadiness } from '../lib/ai/useAiReadiness';
+import { clearAiError, reportAiError } from '../lib/ai/readiness';
 import {
   CARDS_EXCERPT_MAX,
   CARDS_MAX,
   annotateExisting,
+  passageWindow,
   requestCardSet,
   saveCardDrafts,
 } from '../lib/ai/cards';
 import type { CardDraft } from '../lib/ai/cards';
 import { resolveTranslationTarget } from '../lib/ai/translation';
 import { isRtlLanguage } from '../lib/rtl';
+import { CHAPTER_MARK, TITLE_MARK, isolateDocumentRuns } from '../lib/isolateTitle';
 import { cn } from '../lib/utils';
 
 const COUNT_OPTIONS = [3, 5, 8, CARDS_MAX] as const;
@@ -46,6 +49,8 @@ interface Row {
   draft: CardDraft;
   selected: boolean;
   duplicate: boolean;
+  duplicateInBatch: boolean;
+  extracted?: boolean;
   updateAnyway: boolean;
   existingTranslation?: string;
   status: 'new' | 'saved' | 'failed';
@@ -55,21 +60,40 @@ interface AiCardsDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onConfigureAi?: () => void;
+  /** Explicit reader selection (§23). When present the dialog opens with an
+   *  editable, bounded passage preview in the selection's own language. */
+  selection?: SelectionPassage | null;
+}
+
+/** What a reader hands to the cards dialog for an explicit selection. */
+export interface SelectionPassage {
+  text: string;
+  language: string;
+  textId: string;
+  textTitle: string;
+  chapterIndex?: number;
+  chapterTitle?: string;
 }
 
 /** AI card-set drafting (P4 / Surface B): configure → review → confirm → save.
  *  Nothing reaches the vocabulary before the explicit confirmation. */
-export default function AiCardsDialog({ open, onOpenChange, onConfigureAi }: AiCardsDialogProps) {
-  const { settings, languages, texts, vocabulary, saveWord } = useApp();
+export default function AiCardsDialog({ open, onOpenChange, onConfigureAi, selection }: AiCardsDialogProps) {
+  const { settings, languages, texts, vocabulary, readingProgress, saveWord } = useApp();
   const { addToast } = useToast();
   const { t } = useTranslation();
 
   const homeLanguage = settings.homeLanguage && languages.some(l => l.id === settings.homeLanguage)
     ? settings.homeLanguage
     : languages[0]?.id ?? 'en';
-  const [mode, setMode] = useState<'topic' | 'passage'>('topic');
+  // Start from the text the learner last read, so "from a passage" means the
+  // passage they are in (§23), not whatever happens to sort first.
+  const lastReadTextId = [...texts]
+    .filter(text => readingProgress[text.id])
+    .sort((a, b) => (readingProgress[b.id]?.updatedAt ?? 0) - (readingProgress[a.id]?.updatedAt ?? 0))[0]?.id;
+  const [mode, setMode] = useState<'topic' | 'passage' | 'selection'>('topic');
   const [topic, setTopic] = useState('');
-  const [passageTextId, setPassageTextId] = useState(texts[0]?.id ?? '');
+  const [selectionText, setSelectionText] = useState('');
+  const [passageTextId, setPassageTextId] = useState(lastReadTextId ?? texts[0]?.id ?? '');
   const [language, setLanguage] = useState(homeLanguage);
   const [translationLanguage, setTranslationLanguage] = useState(
     resolveTranslationTarget(settings.ai.translationTarget, homeLanguage, languages),
@@ -78,31 +102,38 @@ export default function AiCardsDialog({ open, onOpenChange, onConfigureAi }: AiC
   const [rows, setRows] = useState<Row[]>([]);
   const [step, setStep] = useState<'form' | 'loading' | 'review' | 'confirm' | 'saving' | 'result'>('form');
   const [errorCode, setErrorCode] = useState<string | null>(null);
-  const [keyStatus, setKeyStatus] = useState<{ provider: string; stored: boolean } | null>(null);
+  const { readiness } = useAiReadiness();
   const [online, setOnline] = useState(() => typeof navigator === 'undefined' || navigator.onLine);
   const requestRef = useRef<AbortController | null>(null);
   useEffect(() => () => { requestRef.current?.abort(); }, []);
+  // §22/§23: disabling AI stops an in-flight request; generated cards stay.
+  useEffect(() => {
+    if (settings.ai.enabled) return;
+    requestRef.current?.abort();
+    requestRef.current = null;
+    setStep(prev => prev === 'loading' ? 'form' : prev);
+  }, [settings.ai.enabled]);
 
   const selectedText = texts.find(text => text.id === passageTextId);
-  const excerpt = mode === 'passage' ? (selectedText?.content ?? '').slice(0, CARDS_EXCERPT_MAX) : '';
-  const available = settings.ai.enabled
-    && settings.ai.mode === 'own-key'
-    && online
-    && keyStatus?.provider === settings.ai.provider
-    && keyStatus.stored;
-  const selectedRows = rows.filter(row => row.selected && row.draft.word.trim() && row.draft.translation.trim());
-  const canGenerate = available && step !== 'loading' && (mode === 'passage' ? excerpt.trim().length > 0 : topic.trim().length > 0);
-  const errorText = t(ERROR_KEYS[errorCode ?? ''] ?? 'aiCards.error.generic');
+  const passage = mode === 'passage' && selectedText
+    ? passageWindow(selectedText, readingProgress[selectedText.id])
+    : null;
+  const excerpt = mode === 'selection'
+    ? selectionText.trim().slice(0, CARDS_EXCERPT_MAX)
+    : mode === 'passage' ? (passage?.excerpt ?? '') : '';
+  const available = readiness.canRequest && online;
+  const selectedRows = rows.filter(row => row.selected && !row.duplicateInBatch && row.draft.word.trim() && row.draft.translation.trim());
+  const canGenerate = available && step !== 'loading' && (mode === 'topic' ? topic.trim().length > 0 : excerpt.trim().length > 0);
+  const effectiveError = errorCode ?? readiness.errorCode ?? null;
+  const errorText = t(ERROR_KEYS[effectiveError ?? ''] ?? 'aiCards.error.generic');
+  const statusText = !online
+    ? t('aiCards.statusOffline')
+    : readiness.code === 'ai-disabled'
+      ? t('aiCards.statusDisabled')
+      : readiness.canRequest
+        ? t(readiness.verification === 'key' ? 'aiCards.statusReady' : 'aiCards.statusUnverified')
+        : t('aiCards.setupTitle');
   const failedRows = rows.filter(row => row.status === 'failed');
-
-  useEffect(() => {
-    if (!open) return;
-    let active = true;
-    void getAiKey(settings.ai.provider).then(key => {
-      if (active) setKeyStatus({ provider: settings.ai.provider, stored: !!key });
-    }).catch(() => { if (active) setKeyStatus({ provider: settings.ai.provider, stored: false }); });
-    return () => { active = false; };
-  }, [open, settings.ai.provider]);
 
   useEffect(() => {
     const updateOnline = () => setOnline(navigator.onLine);
@@ -110,6 +141,21 @@ export default function AiCardsDialog({ open, onOpenChange, onConfigureAi }: AiC
     window.addEventListener('offline', updateOnline);
     return () => { window.removeEventListener('online', updateOnline); window.removeEventListener('offline', updateOnline); };
   }, []);
+
+  // A fresh explicit selection opens on an editable, bounded preview in its
+  // own language. Selection alone never transmits; Generate is still required.
+  const selectionKey = selection ? `${selection.textId}:${selection.chapterIndex ?? -1}:${selection.text}` : '';
+  const lastSelectionRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!open || !selection || lastSelectionRef.current === selectionKey) return;
+    lastSelectionRef.current = selectionKey;
+    setMode('selection');
+    setSelectionText(selection.text.slice(0, CARDS_EXCERPT_MAX));
+    setLanguage(languages.some(l => l.id === selection.language) ? selection.language : homeLanguage);
+    setStep('form');
+    setRows([]);
+    setErrorCode(null);
+  }, [open, selection, selectionKey, languages, homeLanguage]);
 
   useEffect(() => {
     if (languages.length && !languages.some(l => l.id === language)) setLanguage(homeLanguage);
@@ -145,23 +191,26 @@ export default function AiCardsDialog({ open, onOpenChange, onConfigureAi }: AiC
         language,
         translationLanguage,
         topic: mode === 'topic' ? topic.trim() : undefined,
-        excerpt: mode === 'passage' ? excerpt : undefined,
+        excerpt: mode === 'topic' ? undefined : excerpt,
         count,
       }, { settings: settings.ai, apiKey: key, signal: controller.signal });
       if (controller.signal.aborted) return;
-      const annotated = annotateExisting(result.cards, vocabulary, language);
-      setRows(annotated.map(({ card, existing }) => ({
+      const annotated = annotateExisting(result.cards, vocabulary, language, mode === 'topic' ? undefined : excerpt);
+      setRows(annotated.map(({ card, existing, duplicateInBatch, extracted }) => ({
         draft: { ...card },
-        selected: !existing,
+        selected: !existing && !duplicateInBatch,
         duplicate: !!existing,
+        duplicateInBatch,
+        extracted,
         updateAnyway: false,
         existingTranslation: existing?.translation,
         status: 'new' as const,
       })));
       setStep('review');
+      clearAiError(settings.ai);
     } catch (error) {
       if (controller.signal.aborted) return;
-      setErrorCode(error instanceof AiClientError ? error.code : 'unknown');
+      setErrorCode(reportAiError(settings.ai, error) ?? 'unknown');
       setStep('form');
     } finally {
       if (requestRef.current === controller) requestRef.current = null;
@@ -200,15 +249,15 @@ export default function AiCardsDialog({ open, onOpenChange, onConfigureAi }: AiC
     save(cards);
   };
 
-  const selectableRows = rows.filter(row => !(row.duplicate && !row.updateAnyway));
+  const selectableRows = rows.filter(row => !(row.duplicate && !row.updateAnyway) && !row.duplicateInBatch);
   const allSelected = selectableRows.length > 0 && selectableRows.every(row => row.selected);
   const toggleAll = () => {
     const target = !allSelected;
-    setRows(previous => previous.map(row => (row.duplicate && !row.updateAnyway ? row : { ...row, selected: target })));
+    setRows(previous => previous.map(row => (row.duplicate && !row.updateAnyway) || row.duplicateInBatch ? row : { ...row, selected: target }));
   };
 
   const dialogClass = cn(
-    '!left-0 !top-auto !bottom-0 !flex !h-[min(760px,calc(100dvh-1rem))] !max-h-[100dvh] !w-full !max-w-none !translate-x-0 !translate-y-0 !flex-col !gap-0 !overflow-hidden !p-0 !rounded-b-none !rounded-t-2xl border border-hairline bg-popover pb-[calc(1rem_+_var(--app-safe-bottom))] brick-shadow-lg',
+    '!left-0 !top-auto !bottom-0 !flex !h-[min(760px,calc(100dvh-1rem))] !max-h-[100dvh] !w-full !max-w-none !translate-x-0 !translate-y-0 !flex-col !gap-0 !overflow-hidden !p-0 !rounded-b-none !rounded-t-2xl border border-border bg-popover pb-[calc(1rem_+_var(--app-safe-bottom))] brick-shadow-lg',
     'sm:!left-1/2 sm:!top-1/2 sm:!bottom-auto sm:!h-auto sm:!max-h-[85dvh] sm:!w-[calc(100%-2rem)] sm:!max-w-[760px] sm:!-translate-x-1/2 sm:!-translate-y-1/2 sm:!rounded-2xl sm:!pb-0',
   );
 
@@ -224,7 +273,7 @@ export default function AiCardsDialog({ open, onOpenChange, onConfigureAi }: AiC
           <div className="min-w-0">
             <DialogTitle className="font-heading text-xl font-bold">{step === 'form' || step === 'loading' ? t('aiCards.title') : t('aiCards.reviewTitle')}</DialogTitle>
             <DialogDescription className="mt-1 text-xs">
-              {settings.ai.provider === 'anthropic' ? 'Anthropic' : 'OpenRouter'} · {t(!online ? 'aiCards.statusOffline' : !settings.ai.enabled ? 'aiCards.statusDisabled' : available ? 'aiCards.statusReady' : 'aiCards.setupTitle')}
+              {settings.ai.provider === 'anthropic' ? 'Anthropic' : 'OpenRouter'} · {statusText}
               {rows.length > 0 && <span className="ml-2 rounded-pill border border-hairline bg-muted px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider">{t('aiCards.draftBadge', { count: rows.length })}</span>}
             </DialogDescription>
           </div>
@@ -232,15 +281,16 @@ export default function AiCardsDialog({ open, onOpenChange, onConfigureAi }: AiC
       </header>
 
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-4 sm:px-6 sm:py-5">
-        {!available ? <div className="space-y-3 rounded-control border border-hairline bg-muted/40 p-4">
+        {!available && rows.length === 0 ? <div className="space-y-3 rounded-control border border-hairline bg-muted/40 p-4">
           <p className="text-sm font-medium">{t('aiCards.setupTitle')}</p>
           <p className="text-sm leading-relaxed text-muted-foreground">{t('aiCards.setupBody')}</p>
+          {effectiveError && effectiveError !== 'not-configured' && <p role="alert" className="text-sm text-destructive">{errorText}</p>}
           {onConfigureAi && <Button type="button" className="min-h-11" onClick={() => { close(); onConfigureAi(); }}>{t('aiCards.enableInSettings')}</Button>}
         </div> : step === 'form' ? <div className="space-y-4">
           <div className="grid gap-2">
             <span className="text-sm font-medium">{t('aiCards.from')}</span>
             <div className="flex flex-wrap gap-2">
-              {(['topic', 'passage'] as const).map(value => <Button key={value} type="button" size="sm" variant={mode === value ? 'secondary' : 'outline'} className="min-h-11" aria-pressed={mode === value} onClick={() => setMode(value)}>{value === 'topic' ? t('aiCards.modeTopic') : t('aiCards.modePassage')}</Button>)}
+              {(['topic', 'passage', ...(selection ? ['selection'] as const : [])] as const).map(value => <Button key={value} type="button" size="sm" variant={mode === value ? 'secondary' : 'outline'} className="min-h-11" aria-pressed={mode === value} onClick={() => setMode(value)}>{value === 'topic' ? t('aiCards.modeTopic') : value === 'passage' ? t('aiCards.modePassage') : t('aiCards.modeSelection')}</Button>)}
             </div>
           </div>
           {mode === 'topic' ? <div className="grid gap-2">
@@ -249,17 +299,54 @@ export default function AiCardsDialog({ open, onOpenChange, onConfigureAi }: AiC
               <span className="text-xs text-muted-foreground">{topic.length}/120</span>
             </div>
             <Input id="cards-topic" value={topic} maxLength={120} placeholder={t('aiCards.topicPlaceholder')} onChange={event => setTopic(event.target.value)} />
+          </div> : mode === 'selection' && selection ? <div className="grid gap-2">
+            <div className="flex items-baseline justify-between gap-2">
+              <Label htmlFor="cards-selection" className="text-sm font-medium">{t('aiCards.selectionPreview')}</Label>
+              <span className="text-xs text-muted-foreground">{selectionText.length}/{CARDS_EXCERPT_MAX}</span>
+            </div>
+            <Textarea
+              id="cards-selection"
+              className="min-h-28 max-h-[32dvh] resize-y"
+              maxLength={CARDS_EXCERPT_MAX}
+              dir={isRtlLanguage(language) ? 'rtl' : undefined}
+              value={selectionText}
+              onChange={event => setSelectionText(event.target.value)}
+            />
+            <p className="text-start text-xs leading-relaxed text-muted-foreground">
+              {selection.chapterTitle
+                ? isolateDocumentRuns(
+                    t('aiCards.selectionFromChapter', { title: TITLE_MARK, chapter: CHAPTER_MARK }),
+                    { title: selection.textTitle, chapter: selection.chapterTitle },
+                  )
+                : isolateDocumentRuns(
+                    t('aiCards.selectionFrom', { title: TITLE_MARK }),
+                    { title: selection.textTitle },
+                  )}
+            </p>
+            {selection.text.length > CARDS_EXCERPT_MAX && <p className="text-xs leading-relaxed text-muted-foreground">{t('aiCards.selectionBounded', { count: CARDS_EXCERPT_MAX })}</p>}
           </div> : <div className="grid gap-3">
             <div className="grid gap-2">
               <Label htmlFor="cards-text" className="text-sm font-medium">{t('aiCards.passage')}</Label>
               <Select value={passageTextId} onValueChange={value => { if (value) setPassageTextId(value); }}>
                 <SelectTrigger id="cards-text" className="w-full min-h-11"><SelectValue placeholder={t('aiCards.passagePlaceholder')} /></SelectTrigger>
-                <SelectContent>{texts.map(text => <SelectItem key={text.id} value={text.id}>{text.title} · {languages.find(l => l.id === text.language)?.name ?? text.language}</SelectItem>)}</SelectContent>
+                <SelectContent>{texts.map(text => <SelectItem key={text.id} value={text.id}><span className="min-w-0 truncate text-start"><bdi dir="auto">{text.title}</bdi> · {languages.find(l => l.id === text.language)?.name ?? text.language}</span></SelectItem>)}</SelectContent>
               </Select>
             </div>
-            {selectedText && <div className="space-y-1">
-              <p className="whitespace-pre-wrap break-words rounded-control border border-hairline bg-muted/30 p-3 text-xs leading-relaxed text-muted-foreground">{excerpt}</p>
-              <p className="text-xs text-muted-foreground">{t('aiCards.excerptNote', { count: Math.min(selectedText.content.length, CARDS_EXCERPT_MAX) })}</p>
+            {selectedText && passage && <div className="space-y-1">
+              <p className="whitespace-pre-wrap break-words rounded-control border border-hairline bg-muted/30 p-3 text-xs leading-relaxed text-muted-foreground">{passage.excerpt}</p>
+              <p className="text-start text-xs text-muted-foreground">
+                {passage.atSavedPosition
+                  ? passage.chapterTitle
+                    ? isolateDocumentRuns(
+                        t('aiCards.excerptFromChapter', { chapter: CHAPTER_MARK, count: passage.excerpt.length }),
+                        { chapter: passage.chapterTitle },
+                      )
+                    : t('aiCards.excerptFromPosition', {
+                        chapter: passage.chapterIndex + 1,
+                        count: passage.excerpt.length,
+                      })
+                  : t('aiCards.excerptNote', { count: passage.excerpt.length })}
+              </p>
             </div>}
           </div>}
           <div className="grid gap-3 sm:grid-cols-3">
@@ -286,14 +373,16 @@ export default function AiCardsDialog({ open, onOpenChange, onConfigureAi }: AiC
             </div>
           </div>
           <p className="text-xs leading-relaxed text-muted-foreground">{t('aiCards.noXpNote')}</p>
-          {errorCode && <p role="alert" className="text-sm text-destructive">{errorText}</p>}
+          {effectiveError && <p role="alert" className="text-sm text-destructive">{errorText}</p>}
         </div> : step === 'loading' ? <div className="space-y-3" aria-hidden="true">
           {Array.from({ length: 5 }).map((_, index) => <div key={index} className="h-14 w-full animate-pulse rounded-control bg-muted" />)}
           <p role="status" className="pt-2 text-sm text-muted-foreground">{t('aiCards.generating')}</p>
         </div> : step === 'confirm' ? <div className="space-y-4">
+          {!available && <p role="status" className="rounded-control border border-hairline bg-muted/40 p-3 text-xs leading-relaxed text-muted-foreground">{t('aiCards.offlineDraft')}</p>}
           <p className="font-heading text-lg font-semibold">{t('aiCards.confirmTitle', { count: selectedRows.length })}</p>
           <p className="text-sm leading-relaxed text-muted-foreground">{t('aiCards.confirmBody')}</p>
         </div> : <div className="space-y-3">
+          {!available && <p role="status" className="rounded-control border border-hairline bg-muted/40 p-3 text-xs leading-relaxed text-muted-foreground">{t('aiCards.offlineDraft')}</p>}
           {step === 'result' && <p className="rounded-control border border-hairline bg-muted/40 p-3 text-sm">{t('aiCards.result', { saved: rows.filter(row => row.status === 'saved').length, failed: failedRows.length })}</p>}
           {step === 'review' && <div className="flex flex-wrap items-center justify-between gap-2">
             <Button type="button" variant="outline" size="sm" className="min-h-11" onClick={toggleAll} aria-pressed={allSelected}>{t('aiCards.selectAll')}</Button>
@@ -301,24 +390,27 @@ export default function AiCardsDialog({ open, onOpenChange, onConfigureAi }: AiC
           </div>}
           <ul className="space-y-3">
             {rows.map((row, index) => <li key={`${row.draft.word}_${index}`} className={cn('space-y-2 rounded-control border border-hairline p-3', row.status === 'failed' && 'border-destructive/40 bg-destructive/5')}>
-              <div className="flex flex-wrap items-center gap-2">
+              <label className="flex min-h-11 flex-wrap items-center gap-2">
                 <input
                   type="checkbox"
-                  className="size-4 shrink-0 accent-primary"
+                  className="size-[18px] shrink-0 accent-primary"
                   checked={row.selected}
-                  disabled={step === 'saving' || (row.duplicate && !row.updateAnyway)}
+                  disabled={step === 'saving' || row.duplicateInBatch || (row.duplicate && !row.updateAnyway)}
                   aria-label={t('aiCards.include', { word: row.draft.word })}
                   onChange={event => updateRow(index, { selected: event.target.checked })}
                 />
                 <span className="min-w-0 flex-1 truncate font-medium" dir={isRtlLanguage(language) ? 'rtl' : undefined}>{row.draft.word}</span>
-                {row.duplicate ? <span className="rounded-pill border border-hairline bg-muted px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider">{t('aiCards.alreadySaved')}</span>
-                  : <span className="text-[10px] uppercase tracking-wider text-muted-foreground">{t('aiCards.newBadge')}</span>}
-                {row.status === 'saved' && <span className="text-xs text-primary">{t('aiCards.savedBadge')}</span>}
+                {row.duplicateInBatch
+                  ? <span className="rounded-pill border border-dashed border-hairline bg-muted px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">{t('aiCards.duplicateInBatch')}</span>
+                  : row.duplicate ? <span className="rounded-pill border border-hairline bg-muted px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider">{t('aiCards.alreadySaved')}</span>
+                    : <span className="text-[10px] uppercase tracking-wider text-muted-foreground">{t('aiCards.newBadge')}</span>}
+                {mode !== 'topic' && row.extracted !== undefined && <span className={cn('rounded-pill border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider', row.extracted ? 'border-primary/30 bg-primary/10 text-primary-text' : 'border-hairline bg-muted text-muted-foreground')}>{t(row.extracted ? 'aiCards.inPassage' : 'aiCards.inspired')}</span>}
+                {row.status === 'saved' && <span className="text-xs text-primary-text">{t('aiCards.savedBadge')}</span>}
                 {row.status === 'failed' && <span className="text-xs text-destructive">{t('aiCards.failedBadge')}</span>}
-              </div>
+              </label>
               {row.duplicate && <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                 <span>{t('aiCards.existingTranslation', { translation: row.existingTranslation ?? '—' })}</span>
-                {!row.updateAnyway && <Button type="button" variant="ghost" size="sm" className="min-h-9" onClick={() => updateRow(index, { updateAnyway: true, selected: true })}>{t('aiCards.updateAnyway')}</Button>}
+                {!row.updateAnyway && <Button type="button" variant="ghost" size="sm" className="min-h-11" onClick={() => updateRow(index, { updateAnyway: true, selected: true })}>{t('aiCards.updateAnyway')}</Button>}
               </div>}
               <div className="grid gap-2 sm:grid-cols-2">
                 <Input
@@ -347,12 +439,12 @@ export default function AiCardsDialog({ open, onOpenChange, onConfigureAi }: AiC
               />
             </li>)}
           </ul>
-          {errorCode && <p role="alert" className="text-sm text-destructive">{errorText}</p>}
+          {effectiveError && <p role="alert" className="text-sm text-destructive">{errorText}</p>}
         </div>}
       </div>
 
       <footer className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-hairline bg-muted/20 p-3 pb-[calc(.75rem_+_var(--app-safe-bottom))] sm:p-4 sm:pb-4">
-        {!available ? <Button type="button" className="min-h-11" onClick={close}>{t('common.close')}</Button>
+        {!available && rows.length === 0 ? <Button type="button" className="min-h-11" onClick={close}>{t('common.close')}</Button>
           : step === 'form' ? <>
               <Button type="button" variant="outline" className="min-h-11" onClick={close}>{t('common.cancel')}</Button>
               <Button type="button" className="min-h-11" onClick={() => void generate()} disabled={!canGenerate}><Sparkles className="size-4" />{errorCode ? t('aiCards.tryAgain') : t('aiCards.generate')}</Button>
@@ -368,7 +460,7 @@ export default function AiCardsDialog({ open, onOpenChange, onConfigureAi }: AiC
             </>
           : <>
               <Button type="button" variant="outline" className="min-h-11" onClick={close} disabled={step === 'saving'}>{t('common.cancel')}</Button>
-              <Button type="button" variant="ghost" className="min-h-11" onClick={() => void generate()} disabled={step === 'saving'}><RefreshCw className="size-4" />{t('aiCards.regenerate')}</Button>
+              <Button type="button" variant="ghost" className="min-h-11" onClick={() => void generate()} disabled={step === 'saving' || !available}><RefreshCw className="size-4" />{t('aiCards.regenerate')}</Button>
               <Button type="button" className="min-h-11" onClick={() => setStep('confirm')} disabled={step === 'saving' || selectedRows.length === 0}>{t('aiCards.saveCards', { count: selectedRows.length })}</Button>
             </>}
       </footer>

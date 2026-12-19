@@ -2,16 +2,17 @@ import { cancelRequest, finishRequest } from '../src/lib/ai/requestLifecycle.ts'
 import { assert } from './test-helpers.mjs';
 import { mock } from 'node:test';
 import { readFileSync } from 'node:fs';
-import { chatComplete, AiClientError, resetAiStateForTests, requestStructuredAi, translateWord, invalidateTranslationCache, suggestDefinition, explainGrammar, generateText, verifyKey, checkOpenRouterModel, requestTimeoutMs, requestTokenBudget, isReasoningModel } from '../src/lib/ai/aiClient.ts';
-import { buildChatContext, buildTranslationContext, listDueWords } from '../src/lib/ai/contextBuilder.ts';
+import { chatComplete, chatCompleteStream, AiClientError, resetAiStateForTests, requestStructuredAi, translateWord, invalidateTranslationCache, suggestDefinition, explainGrammar, generateText, verifyKey, checkOpenRouterModel, requestTimeoutMs, requestTokenBudget, isReasoningModel } from '../src/lib/ai/aiClient.ts';
+import { buildChatContext, buildTranslationContext, listDueWords, sentenceAroundOffset, excerptAroundOffset, excerptFromOffset } from '../src/lib/ai/contextBuilder.ts';
 import { isGrammarChatResult, buildGrammarMessages, requestGrammarReply } from '../src/lib/ai/grammar.ts';
 import { resolveTranslationTarget } from '../src/lib/ai/translation.ts';
 import { isStoryDraft, countWords, selectStoryWords, buildStoryMessages, requestStoryDraft, storyTextPayload } from '../src/lib/ai/story.ts';
 import { isCardDraft, isCardSetResponse, cardKey, cardAnnotation, annotateExisting, buildCardsMessages, requestCardSet, saveCardDrafts } from '../src/lib/ai/cards.ts';
 import { isClozeExercise, isClozeSetResponse, isClozeAnswerCorrect, isNearMiss, selectClozeWords, buildClozeMessages, requestClozeSet } from '../src/lib/ai/cloze.ts';
-import { ROLEPLAY_MAX_TURNS, ROLEPLAY_MAX_TOKENS, ROLEPLAY_SCENARIOS, buildRoleplayMessages, requestRoleplayTurn, appendRoleplayTurn, setLastLearnerCorrection, roleplayAtCap } from '../src/lib/ai/roleplay.ts';
+import { ROLEPLAY_MAX_TURNS, ROLEPLAY_MAX_TOKENS, ROLEPLAY_SCENARIOS, buildRoleplayMessages, requestRoleplayTurn, appendRoleplayTurn, setLastLearnerCorrection, roleplayAtCap, learnerTurnCount } from '../src/lib/ai/roleplay.ts';
 import { mapOpenRouterModels, filterModels, fetchOpenRouterModels, loadModelCatalog, modelDisplayName, resetModelCatalogCacheForTests } from '../src/lib/ai/modelCatalog.ts';
 import { boundedDueLimit, isAllowlistedTool } from '../src/lib/ai/tools.ts';
+import { cleanExpressionText, initialExpression, findExpression, buildExpressionAnnotation, saveExpressionToVocabulary } from '../src/lib/ai/saveExpression.ts';
 
 const settings = { enabled: true, mode: 'own-key', provider: 'openrouter', openRouterModel: 'test-model', anthropicModel: 'test-anthropic' };
 const message = [{ role: 'user', content: 'Hello' }];
@@ -228,8 +229,52 @@ assert(buildTranslationContext('word', 'x'.repeat(500)).context.length === 300, 
 assert(buildTranslationContext('word', 'First sentence. The word is here! Last sentence.').context === 'The word is here!', 'one sentence context');
 const vocabulary = Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`w${i}`, { word: `w${i}`, status: 'learning-1', translation: 'T', dueAt: 1 }]));
 assert(listDueWords(vocabulary, 30, 10).length === 20, 'due summary capped');
-assert(buildChatContext(Array.from({ length: 15 }, () => message[0]), vocabulary).length === 11, 'last 10 turns');
-assert(!JSON.stringify(buildChatContext(message, vocabulary)).includes('dueAt'), 'chat excludes full vocabulary records');
+assert(buildChatContext({ history: Array.from({ length: 15 }, () => message[0]), vocabulary }).length === 11, 'last 10 turns');
+assert(!JSON.stringify(buildChatContext({ history: message, vocabulary, attachWords: true })).includes('dueAt'), 'chat excludes full vocabulary records');
+
+// §5 P0: all four attachment combinations reach the outgoing messages. The
+// UI caller previously omitted both flags, so enabled toggles sent nothing.
+{
+  const hist = [{ role: 'user', content: 'What does harbor mean here?' }];
+  const book = { title: 'Test Book', excerpt: 'Zebra quantum harbor lantern sentence.' };
+  const neither = JSON.stringify(buildChatContext({ history: hist, vocabulary, currentText: book }));
+  assert(!neither.includes('Zebra quantum') && !neither.includes('Learner vocabulary:'), '§5 neither attachment sends nothing extra');
+  const readingOnly = JSON.stringify(buildChatContext({ history: hist, vocabulary, currentText: book, attachText: true }));
+  assert(readingOnly.includes('Zebra quantum harbor lantern') && !readingOnly.includes('Learner vocabulary:'), '§5 reading-only sends the excerpt, no vocabulary');
+  const wordsOnly = JSON.stringify(buildChatContext({ history: hist, vocabulary, currentText: book, attachWords: true }));
+  assert(!wordsOnly.includes('Zebra quantum') && wordsOnly.includes('Learner vocabulary:'), '§5 vocabulary-only sends words, no excerpt');
+  const both = buildChatContext({ history: hist, vocabulary, currentText: book, attachText: true, attachWords: true });
+  assert(both[1].content.includes('Zebra quantum') && both[0].content.includes('Learner vocabulary:'), '§5 both attachments are present, excerpt as its own system message');
+  const noExcerpt = buildChatContext({ history: hist, currentText: { title: 'Empty', excerpt: '   ' }, attachText: true });
+  assert(noExcerpt.length === 2 && !JSON.stringify(noExcerpt).includes('excerpt:'), '§5 blank excerpt attaches nothing instead of a title-only claim');
+  const ranked = buildChatContext({ history: hist, vocabulary: { harbor_en: { word: 'harbor', translation: 'Hafen', status: 'learning-1' }, far_en: { word: 'faraway', translation: 'weit', status: 'known' } }, attachWords: true, now: 0 });
+  assert(ranked[0].content.indexOf('harbor (Hafen)') !== -1 && ranked[0].content.indexOf('harbor (Hafen)') < ranked[0].content.indexOf('faraway (weit)'), '§5 vocabulary subset ranks question words first');
+  const filtered = buildChatContext({ history: hist, vocabulary: { en1: { word: 'harbor', translation: 'Hafen', status: 'known', language: 'en' }, de1: { word: 'Brücke', translation: 'bridgeBond', status: 'known', language: 'de' } }, attachWords: true, vocabularyLanguage: 'en', now: 0 });
+  assert(filtered[0].content.includes('harbor (Hafen)') && !filtered[0].content.includes('bridgeBond'), '§20 vocabulary language filter excludes other languages');
+  const noCapture = buildChatContext({ history: hist, currentText: { title: 'T', content: 'Opening words here.' }, attachText: true });
+  assert(!JSON.stringify(noCapture).includes('Opening words'), 'F2 raw content without a reader capture attaches nothing');
+}
+
+// §8/§10 occurrence sentence: exact tapped offset wins, repeated words differ.
+{
+  const passage = 'He deposited money at the financial bank. They sat quietly on the river bank. Final line';
+  const firstBank = passage.indexOf('bank.', 10);
+  const secondBank = passage.indexOf('bank.', firstBank + 1);
+  assert(sentenceAroundOffset(passage, firstBank) === 'He deposited money at the financial bank.', 'first occurrence sentence');
+  assert(sentenceAroundOffset(passage, secondBank) === 'They sat quietly on the river bank.', 'second occurrence sentence differs');
+  assert(sentenceAroundOffset(passage, passage.length) === 'Final line', 'unterminated last sentence');
+  assert(sentenceAroundOffset('', 5) === '' && sentenceAroundOffset('One.', 999) === 'One.', 'bounds are clamped');
+  const longPara = `${'filler words here '.repeat(40)}Target sentence. ${'more filler '.repeat(40)}`;
+  const target = sentenceAroundOffset(longPara, longPara.indexOf('Target'));
+  assert(target.includes('Target sentence.') && target.length <= 300, 'overlong paragraph is bounded around the tapped word');
+  const around = excerptAroundOffset(passage, secondBank);
+  assert(around.includes('river bank.') && around.length <= 700, 'reader excerpt is centred on the visible offset');
+  const longAround = excerptAroundOffset(longPara, longPara.indexOf('Target'));
+  assert(longAround.includes('Target sentence.') && longAround.length <= 700, 'reader excerpt windows a single long sentence');
+  const forward = excerptFromOffset(passage, secondBank);
+  assert(forward.startsWith('They sat quietly on the river bank.'), 'visible-passage excerpt starts at the anchor sentence');
+  assert(!forward.includes('financial bank'), 'visible-passage excerpt never reaches back to earlier sentences');
+}
 assert(boundedDueLimit(100) === 20 && isAllowlistedTool('lookupWord') && !isAllowlistedTool('deleteEverything'), 'tool allowlist');
 
 // --- requestStructuredAi: one request, outermost JSON, caller-validated shape ---
@@ -758,7 +803,7 @@ assert(!isGrammarChatResult('nope'), 'non-object rejected');
 
 // Toggle OFF must send exactly today's plain chat request; toggle ON replaces
 // only the system prompt and makes one request with the same 512-token budget.
-const grammarBase = buildChatContext([{ role: 'user', content: 'I goes home.' }], {});
+const grammarBase = buildChatContext({ history: [{ role: 'user', content: 'I goes home.' }] });
 let offBody, onBody, onRequests = 0;
 await chatComplete(grammarBase, { settings, apiKey: 'test', fetchImpl: async (_url, init) => {
   offBody = JSON.parse(init.body);
@@ -787,10 +832,17 @@ try {
 assert(truncatedGrammarCode === 'invalid-response', 'truncated grammar JSON is invalid-response');
 
 // Feedback is display-only: the grammar path must not reach vocabulary/SRS.
+// The dialog's ONE vocabulary write is the explicit §18/§24 save-expression
+// confirm, delegated to saveExpressionToVocabulary with trackActivity:false
+// and an annotation that never carries status/SRS fields.
 const grammarSource = readFileSync(new URL('../src/lib/ai/grammar.ts', import.meta.url), 'utf8');
 const chatDialogSource = readFileSync(new URL('../src/components/BrikkyChatDialog.tsx', import.meta.url), 'utf8');
+const saveExpressionSource = readFileSync(new URL('../src/lib/ai/saveExpression.ts', import.meta.url), 'utf8');
 assert(!/saveWord|updateGamification|dueAt|repetitions|easeFactor/.test(grammarSource), 'grammar module never touches vocabulary or SRS');
-assert(!/saveWord|updateGamification|dueAt|repetitions|easeFactor/.test(chatDialogSource), 'chat dialog never mutates vocabulary or SRS');
+assert(!/dueAt|repetitions|easeFactor|updateGamification/.test(chatDialogSource), 'chat dialog never touches SRS fields or gamification directly');
+assert(chatDialogSource.includes('saveExpressionToVocabulary('), 'dialog saves expressions only through the shared helper');
+assert(!/dueAt|repetitions|easeFactor/.test(saveExpressionSource) && saveExpressionSource.includes('trackActivity: false'),
+  'save-expression helper never carries SRS fields and earns no XP/activity');
 
 
 // --- structured helper: prose brackets before the JSON (fix 2) --------------
@@ -1060,10 +1112,12 @@ assert(JSON.stringify(rpMessages.slice(1)) === JSON.stringify([
   { role: 'assistant', content: 'Guten Tag! Was darf es sein?' },
 ]), 'roleplay history maps learner→user and character→assistant');
 
-const tutorMessages = buildChatContext([{ role: 'user', content: 'Explain this grammar.' }], {});
+const tutorMessages = buildChatContext({ history: [{ role: 'user', content: 'Explain this grammar.' }] });
 assert(!JSON.stringify(tutorMessages).includes('Guten Tag'), 'tutor history never carries roleplay turns');
 const bigSession = { ...rpSession, turns: Array.from({ length: 16 }, (_, i) => ({ role: i % 2 === 0 ? 'learner' : 'character', text: `turn ${i}` })) };
-assert(buildRoleplayMessages(bigSession, rpScenario).length === ROLEPLAY_MAX_TURNS + 1, 'roleplay context is capped at 10 turns plus the system prompt');
+assert(buildRoleplayMessages(bigSession, rpScenario).length === 17, 'roleplay context keeps the last 10 learner exchanges (20 turns) plus the system prompt');
+assert(learnerTurnCount(bigSession) === 8 && !roleplayAtCap(bigSession), 'character replies never consume the learner-turn cap');
+assert(buildRoleplayMessages({ ...rpSession, turns: [] }, rpScenario)[0].content.includes('Open the scene yourself'), 'empty session asks the character to open the scene');
 assert(roleplayAtCap({ ...rpSession, turns: Array.from({ length: 10 }, () => ({ role: 'learner', text: 'x' })) }), 'the turn cap is reached at 10');
 assert(!roleplayAtCap(rpSession), 'a short session is below the cap');
 
@@ -1128,7 +1182,7 @@ assert(withCorrection.turns.length === rpSession.turns.length && rpSession.turns
 const roleplaySource = readFileSync(new URL('../src/lib/ai/roleplay.ts', import.meta.url), 'utf8');
 const chatSource = readFileSync(new URL('../src/components/BrikkyChatDialog.tsx', import.meta.url), 'utf8');
 assert(!/saveWord|applySrs|updateGamification|recordActivity|recordStreak|localStorage|sessionStorage|indexedDB|saveState/.test(roleplaySource), 'roleplay module never writes vocabulary, SRS, gamification or storage');
-assert(!/saveWord\s*\(|applySrs|updateGamification|recordActivity|recordStreak|localStorage|sessionStorage|indexedDB|saveState/.test(chatSource), 'chat dialog never persists roleplay or mutates SRS/gamification');
+assert(!/applySrs|updateGamification|recordActivity|recordStreak|localStorage|sessionStorage|indexedDB|saveState/.test(chatSource), 'chat dialog never persists roleplay or mutates SRS/gamification (the one explicit save-expression write goes through saveExpressionToVocabulary, asserted above)');
 assert(chatSource.includes('role="tab"') && chatSource.includes('aria-selected') && chatSource.includes('switchMode') && chatSource.includes('requestRoleplayTurn'), 'roleplay is a mode of the existing chat dialog');
 assert(/retryRoleplay[\s\S]{0,200}performRoleplayTurn\(rpSession\)/.test(chatSource), 'retry resends the last learner turn without appending a new one');
 assert(chatSource.includes('handleOpenChange') && chatSource.includes("setRpConfirm('discard')"), 'closing with an active session asks to discard');
@@ -1493,6 +1547,310 @@ for (const provider of ['openrouter', 'anthropic']) {
   }
 }
 
+// --- Batch B Slice B1: AI-01 stream/EOF, AI-02 429, AI-05 roleplay, PRIV-01
+// (all mocked; no live provider calls) ---------------------------------------
+resetAiStateForTests();
+const batchBEncoder = new TextEncoder();
+const batchBSseResponse = chunks => ({
+  ok: true,
+  status: 200,
+  headers: { get: name => (name.toLowerCase() === 'content-type' ? 'text/event-stream' : null) },
+  body: new ReadableStream({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(typeof chunk === 'string' ? batchBEncoder.encode(chunk) : chunk);
+      controller.close();
+    },
+  }),
+});
+const batchBStreamOpts = (fetchImpl, extra = {}) => ({ settings, apiKey: 'test', fetchImpl, ...extra });
+
+// AI-01: non-SSE JSON fallback — an HTTP-200 error envelope is classified
+// and thrown, never parsed as an answer.
+{
+  resetAiStateForTests();
+  let calls = 0;
+  try {
+    await chatCompleteStream(message, batchBStreamOpts(async () => {
+      calls++;
+      return respond(200, { error: { message: 'No endpoints found for x:free', status: 404 } });
+    }));
+    assert(false, 'non-SSE error envelope rejects');
+  } catch (error) {
+    assert(error instanceof AiClientError && error.code === 'model-unavailable' && /No endpoints/.test(error.detail ?? ''),
+      'non-SSE {error} envelope is classified (model-unavailable) with its detail');
+  }
+  assert(calls === 1, 'non-SSE envelope is thrown after the single stream attempt');
+}
+{
+  resetAiStateForTests();
+  try {
+    await chatCompleteStream(message, batchBStreamOpts(async () =>
+      respond(200, { error: { code: 429, message: 'Provider returned 429', metadata: { provider_name: 'DeepInfra' } } })));
+    assert(false, 'non-SSE rate-limit envelope rejects');
+  } catch (error) {
+    assert(error.code === 'provider-busy', 'non-SSE upstream 429 envelope is provider-busy');
+  }
+}
+// AI-01: non-SSE empty content — truncated only at the length cap, else invalid.
+for (const [finishReason, expected] of [['stop', 'invalid-response'], ['length', 'truncated']]) {
+  resetAiStateForTests();
+  try {
+    await chatCompleteStream(message, batchBStreamOpts(async () =>
+      respond(200, { choices: [{ message: { content: '   ' }, finish_reason: finishReason }] })));
+    assert(false, `non-SSE empty content (${finishReason}) rejects`);
+  } catch (error) {
+    assert(error.code === expected, `non-SSE empty content with finish_reason ${finishReason} is ${expected}`);
+  }
+}
+// AI-01: abrupt SSE EOF (no [DONE], no finish_reason) keeps partial text as
+// an unavailable interruption; with zero text it throws unavailable.
+{
+  resetAiStateForTests();
+  const result = await chatCompleteStream(message, batchBStreamOpts(async () => batchBSseResponse([
+    'data: {"choices":[{"delta":{"content":"Hel"}}]}\n\n',
+    'data: {"choices":[{"delta":{"content":"lo"}}]}\n\n',
+  ])));
+  assert(result.text === 'Hello' && result.interrupted === true && result.finishReason === 'error' && result.errorCode === 'unavailable',
+    'abrupt SSE EOF with partial text returns an unavailable partial');
+}
+{
+  resetAiStateForTests();
+  try {
+    await chatCompleteStream(message, batchBStreamOpts(async () => batchBSseResponse([
+      'data: {"choices":[{"delta":{}}]}\n\n',
+    ])));
+    assert(false, 'abrupt SSE EOF with zero text rejects');
+  } catch (error) {
+    assert(error instanceof AiClientError && error.code === 'unavailable', 'abrupt SSE EOF with zero text throws unavailable, not an empty stop');
+  }
+}
+// AI-01: explicit completion with empty text is invalid-response, and a
+// trailing event block without a final blank line is still processed.
+{
+  resetAiStateForTests();
+  try {
+    await chatCompleteStream(message, batchBStreamOpts(async () => batchBSseResponse([
+      'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+      'data: [DONE]\n\n',
+    ])));
+    assert(false, '[DONE] with empty text rejects');
+  } catch (error) {
+    assert(error.code === 'invalid-response', '[DONE] with empty text is invalid-response');
+  }
+  // P2-1: whitespace-only SSE streams must throw rather than settle as blank partials.
+  resetAiStateForTests();
+  try {
+    await chatCompleteStream(message, batchBStreamOpts(async () => batchBSseResponse([
+      'data: {"choices":[{"delta":{"content":"   "}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":"\\n"},"finish_reason":"stop"}]}\n\n',
+      'data: [DONE]\n\n',
+    ])));
+    assert(false, '[DONE] with whitespace-only text rejects');
+  } catch (error) {
+    assert(error instanceof AiClientError && error.code === 'invalid-response', '[DONE] with whitespace-only text throws invalid-response');
+  }
+  resetAiStateForTests();
+  try {
+    await chatCompleteStream(message, batchBStreamOpts(async () => batchBSseResponse([
+      'data: {"choices":[{"delta":{"content":"   "}}]}\n\n',
+      'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n',
+      'data: [DONE]\n\n',
+    ])));
+    assert(false, 'length with whitespace-only text rejects');
+  } catch (error) {
+    assert(error instanceof AiClientError && error.code === 'truncated', 'length with whitespace-only text throws truncated');
+  }
+  resetAiStateForTests();
+  try {
+    await chatCompleteStream(message, batchBStreamOpts(async () => batchBSseResponse([
+      'data: {"choices":[{"delta":{"content":"  \\n"}}]}\n\n',
+    ])));
+    assert(false, 'abrupt SSE EOF with whitespace-only text rejects');
+  } catch (error) {
+    assert(error instanceof AiClientError && error.code === 'unavailable', 'abrupt SSE EOF with whitespace-only text throws unavailable');
+  }
+}
+{
+  resetAiStateForTests();
+  const result = await chatCompleteStream(message, batchBStreamOpts(async () => batchBSseResponse([
+    'data: {"choices":[{"delta":{"content":"Hel"}}]}\n\n',
+    'data: {"choices":[{"delta":{"content":"lo"},"finish_reason":"stop"}]}',
+  ])));
+  assert(result.text === 'Hello' && result.interrupted === false && result.finishReason === 'stop',
+    'trailing buffered SSE block (no final blank line) is flushed and processed');
+}
+// AI-01: Anthropic message_stop is the clean explicit completion; EOF
+// before it is an unavailable partial.
+{
+  resetAiStateForTests();
+  const cleanAnthropic = [
+    'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Bon"}}\n\n',
+    'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"jour"}}\n\n',
+    'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n',
+    'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+  ];
+  const clean = await chatCompleteStream(message, batchBStreamOpts(async () => batchBSseResponse(cleanAnthropic), { settings: anthropicSettings }));
+  assert(clean.text === 'Bonjour' && clean.interrupted === false && clean.finishReason === 'stop',
+    'Anthropic message_stop settles as a clean stop');
+  resetAiStateForTests();
+  const abrupt = await chatCompleteStream(message, batchBStreamOpts(async () => batchBSseResponse(cleanAnthropic.slice(0, 2)), { settings: anthropicSettings }));
+  assert(abrupt.text === 'Bonjour' && abrupt.interrupted === true && abrupt.finishReason === 'error' && abrupt.errorCode === 'unavailable',
+    'Anthropic EOF before message_stop is an unavailable partial');
+}
+// AI-01: a pre-token mid-stream error event throws its classified code
+// (never an empty stop); after text, the same error returns a partial.
+{
+  resetAiStateForTests();
+  try {
+    await chatCompleteStream(message, batchBStreamOpts(async () => batchBSseResponse([
+      'data: {"error":{"message":"provider overloaded","code":429,"metadata":{"provider_name":"SomeProvider"}}}\n\n',
+    ])));
+    assert(false, 'pre-token stream error rejects');
+  } catch (error) {
+    assert(error instanceof AiClientError && error.code === 'provider-busy',
+      'pre-token mid-stream error throws provider-busy (embedded 429 + upstream)');
+  }
+  resetAiStateForTests();
+  try {
+    await chatCompleteStream(message, batchBStreamOpts(async () => batchBSseResponse([
+      'data: {"error":{"code":429,"message":"Rate limited"}}\n\n',
+    ])));
+    assert(false, 'pre-token stream 429 rejects');
+  } catch (error) {
+    assert(error.code === 'rate-limited', 'embedded stream 429 without upstream signals is rate-limited');
+  }
+  resetAiStateForTests();
+  const partialAfterError = await chatCompleteStream(message, batchBStreamOpts(async () => batchBSseResponse([
+    'data: {"choices":[{"delta":{"content":"Half"}}]}\n\n',
+    'data: {"error":{"message":"provider exploded","code":500}}\n\n',
+  ])));
+  assert(partialAfterError.text === 'Half' && partialAfterError.interrupted === true
+    && partialAfterError.finishReason === 'error' && partialAfterError.errorCode === 'unavailable',
+    'mid-stream error after text returns the partial with its code');
+  // Output-cap settlement with text and no [DONE] stays a length interruption.
+  resetAiStateForTests();
+  const capped = await chatCompleteStream(message, batchBStreamOpts(async () => batchBSseResponse([
+    'data: {"choices":[{"delta":{"content":"Half"}}]}\n\n',
+    'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n',
+  ])));
+  assert(capped.text === 'Half' && capped.interrupted === true && capped.finishReason === 'length',
+    'finish_reason length with text returns a length interruption');
+}
+
+// AI-02: streaming HTTP 429 — quota is immediate, plain retries once, both
+// settle as rate-limited/provider-busy, never unavailable.
+for (const [label, body, expectedCode, expectedCalls] of [
+  ['daily quota', { error: { message: 'Rate limit exceeded: free-models-per-day' } }, 'rate-limited', 1],
+  ['per-minute limit', { error: { message: 'Rate limit exceeded: requests per minute' } }, 'rate-limited', 2],
+  ['upstream overload', { error: { message: 'Provider returned 429', metadata: { provider_name: 'DeepInfra', raw: 'upstream overloaded' } } }, 'provider-busy', 2],
+]) {
+  resetAiStateForTests();
+  let calls = 0;
+  try {
+    await chatCompleteStream(message, batchBStreamOpts(async () => {
+      calls++;
+      return respond(429, body, { 'retry-after': '0' });
+    }));
+    assert(false, `streaming 429 (${label}) rejects`);
+  } catch (error) {
+    assert(error.code === expectedCode && error.code !== 'unavailable',
+      `streaming 429 (${label}) is ${expectedCode}, not unavailable`);
+  }
+  assert(calls === expectedCalls, `streaming 429 (${label}) makes ${expectedCalls} attempt(s)`);
+}
+
+// AI-05: Anthropic roleplay turns must never be empty or assistant-first.
+{
+  const emptyTurns = buildRoleplayMessages({ ...rpSession, turns: [] }, rpScenario);
+  assert(emptyTurns.length === 2 && emptyTurns[1].role === 'user'
+    && emptyTurns[1].content === 'Please open the scene in character.',
+    'empty roleplay history seeds the opening user turn after system');
+  const characterFirst = buildRoleplayMessages(
+    { ...rpSession, turns: [{ role: 'character', text: 'Bonjour !' }] }, rpScenario);
+  assert(characterFirst.length === 3 && characterFirst[1].role === 'user'
+    && characterFirst[1].content === 'Please open the scene in character.'
+    && characterFirst[2].role === 'assistant' && characterFirst[2].content === 'Bonjour !',
+    'character-first roleplay inserts the opening user turn before the assistant reply');
+  const learnerFirst = buildRoleplayMessages(rpSession, rpScenario);
+  assert(learnerFirst.length === 3 && learnerFirst[1].role === 'user' && learnerFirst[1].content === 'Guten Tag!',
+    'learner-first roleplay history is unchanged (no inserted opening turn)');
+  for (const turns of [[], [{ role: 'character', text: 'Bonjour !' }]]) {
+    resetAiStateForTests();
+    let anthropicBody;
+    const reply = await requestRoleplayTurn({ ...rpSession, turns }, rpScenario, {
+      settings: anthropicSettings, apiKey: 'test',
+      fetchImpl: async (_url, init) => {
+        anthropicBody = JSON.parse(init.body);
+        return respond(200, { content: [{ type: 'text', text: 'Scene opened' }], stop_reason: 'end_turn' });
+      },
+    });
+    assert(anthropicBody.messages.length > 0 && anthropicBody.messages[0].role === 'user'
+      && anthropicBody.messages[0].content === 'Please open the scene in character.',
+      'Anthropic roleplay request sends non-empty messages starting with user');
+    assert(anthropicBody.system.includes('Café') && reply.reply === 'Scene opened',
+      'Anthropic roleplay keeps the system prompt top-level and returns the reply');
+  }
+}
+
+// PRIV-01: credential-shaped provider text is scrubbed at every boundary.
+{
+  const orKey = `sk-or-v1-${'a'.repeat(32)}`;
+  const antKey = `sk-ant-api03-${'c'.repeat(24)}`;
+  const bearer = `Bearer ${'b'.repeat(24)}`;
+  const direct = new AiClientError('unavailable', `failed ${orKey} ${antKey} ${bearer}`);
+  assert((direct.detail.match(/\[redacted\]/g) ?? []).length >= 3
+    && !direct.detail.includes(orKey) && !direct.detail.includes(antKey) && !direct.detail.includes(bearer)
+    && direct.detail.startsWith('failed '),
+    'AiClientError detail redacts OpenRouter, Anthropic and Bearer secrets');
+
+  resetAiStateForTests();
+  try {
+    await chatComplete(message, { settings, apiKey: 'test', fetchImpl: async () =>
+      providerError(401, `Invalid API key ${orKey}`) });
+    assert(false, '401 with secret in message rejects');
+  } catch (error) {
+    assert(error.code === 'unauthorized' && error.detail.includes('[redacted]') && !error.detail.includes(orKey),
+      'providerErrorInfo message is scrubbed before it becomes detail');
+  }
+
+  resetAiStateForTests();
+  try {
+    await chatComplete(message, { settings, apiKey: 'test', fetchImpl: async () => respond(429, {
+      error: {
+        message: `Provider returned 429 ${bearer}`,
+        metadata: { provider_name: 'DeepInfra', raw: `upstream overloaded ${antKey}` },
+      },
+    }, { 'retry-after': '0' }) });
+    assert(false, 'upstream 429 with secrets rejects');
+  } catch (error) {
+    assert(error.code === 'provider-busy' && error.detail.includes('[redacted]')
+      && !error.detail.includes(bearer) && !error.detail.includes(antKey),
+      'upstream 429 classification survives scrubbing and detail carries no secrets');
+  }
+
+  resetAiStateForTests();
+  try {
+    await chatCompleteStream(message, batchBStreamOpts(async () => batchBSseResponse([
+      `data: ${JSON.stringify({ error: { message: `provider overloaded ${orKey}`, code: 429, metadata: { provider_name: 'SomeProvider' } } })}\n\n`,
+    ])));
+    assert(false, 'stream envelope with secret rejects');
+  } catch (error) {
+    assert(error.code === 'provider-busy' && error.detail.includes('[redacted]') && !error.detail.includes(orKey),
+      'stream error envelope extraction scrubs the OpenRouter key from detail');
+  }
+
+  resetAiStateForTests();
+  try {
+    await chatCompleteStream(message, batchBStreamOpts(async () => batchBSseResponse([
+      `data: ${JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: `Overloaded ${antKey}` } })}\n\n`,
+    ]), { settings: anthropicSettings }));
+    assert(false, 'Anthropic stream error with secret rejects');
+  } catch (error) {
+    assert(error.code === 'provider-busy' && error.detail.includes('[redacted]') && !error.detail.includes(antKey),
+      'Anthropic stream error extraction scrubs the Anthropic key from detail');
+  }
+}
+
 // Translate cache identity: case, languages and explicit invalidation.
 mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
 try {
@@ -1648,5 +2006,56 @@ for (const provider of ['openrouter', 'anthropic']) {
   const settled = await pending;
   assert(bodyStarted && settled.error?.code === 'cancelled', `${provider}: abort during body read is cancelled`);
 }
+
+// --- Save expression (§18/§24): explicit local save, duplicates untouched --
+assert(cleanExpressionText('**bold** move\n\n- *quickly* now') === 'bold move quickly now',
+  'expression cleaning strips markdown/list markers and collapses whitespace');
+assert(initialExpression('A long reply follows here.', '  part of   it ') === 'part of it',
+  'a learner text selection seeds the expression field over the whole reply');
+assert(initialExpression('**Mock** answer') === 'Mock answer',
+  'with no selection the cleaned reply seeds the expression field');
+const expressionVocab = {
+  harbor_en: {
+    id: 'v-harbor', word: 'harbor', translation: 'Hafen', tags: ['travel'], status: 'learning-1',
+    language: 'en', usageContext: 'The ferry crossed the harbor at dawn.', definition: 'a sheltered place for ships',
+    repetitions: 3, interval: 7, easeFactor: 2.5, dueAt: 12345, createdAt: 1, updatedAt: 2,
+  },
+};
+assert(findExpression(expressionVocab, 'HARBOR', 'en')?.word === 'harbor',
+  'duplicate lookup follows the saveWord key rule (case-insensitive)');
+assert(findExpression(expressionVocab, 'harbor', 'de') === undefined,
+  'duplicate lookup preserves language: the same word in another language is new');
+const unchangedDuplicate = buildExpressionAnnotation(expressionVocab, ' harbor ', 'en', 'Hafen', 'harbor');
+assert(unchangedDuplicate.existing && Object.keys(unchangedDuplicate.annotation).length === 0,
+  'an unchanged duplicate writes nothing (status/SRS/notes preserved by applySaveWord)');
+const changedDuplicate = buildExpressionAnnotation(expressionVocab, 'harbor', 'en', 'Hafen neu', 'harbor');
+assert(JSON.stringify(changedDuplicate.annotation) === JSON.stringify({ translation: 'Hafen neu' }),
+  'a changed duplicate translation is the ONLY field written');
+const newExpression = buildExpressionAnnotation(expressionVocab, 'the ferry leaves', 'en', 'die Fähre fährt', '**Mock** answer');
+assert(newExpression.annotation.translation === 'die Fähre fährt'
+  && newExpression.annotation.usageContext === 'Mock answer'
+  && !('status' in newExpression.annotation) && !('dueAt' in newExpression.annotation)
+  && !('repetitions' in newExpression.annotation),
+  'a new expression saves translation + source context, never status or SRS fields');
+let capturedSave;
+const savedExpression = saveExpressionToVocabulary({
+  vocabulary: expressionVocab, word: '  the   ferry leaves ', language: 'en',
+  translation: 'die Fähre fährt', sourceContext: 'Mock answer',
+  saveWord: (word, language, annotation, options) => { capturedSave = { word, language, annotation, options }; },
+});
+assert(savedExpression.word === 'the ferry leaves' && !savedExpression.existing
+  && capturedSave.word === 'the ferry leaves' && capturedSave.language === 'en'
+  && capturedSave.options?.trackActivity === false,
+  'saving cleans the word, keeps its language and earns no XP/activity');
+assert(findExpression(expressionVocab, '**harbor**', 'en')?.word === 'harbor',
+  'duplicate lookup normalizes exactly like the save (markdown cleaned before keying)');
+let cleanedEmptyRejected = false;
+try {
+  saveExpressionToVocabulary({
+    vocabulary: expressionVocab, word: '** **', language: 'en',
+    translation: 'empty', sourceContext: 'x', saveWord: () => { cleanedEmptyRejected = 'saved'; },
+  });
+} catch { cleanedEmptyRejected = true; }
+assert(cleanedEmptyRejected === true, 'a word that cleans to empty is rejected, never saved');
 
 console.log('ALL AI ASSERTIONS PASSED ✅');

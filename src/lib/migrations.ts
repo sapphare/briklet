@@ -21,12 +21,188 @@
  *   debounced save, so migration happens once and stays stamped.
  */
 
-import type { AiSettings, AppState } from '../types';
-import { normalizeViewPreferences } from './preferences.ts';
+import type { AiSettings, AppSettings, AppState, LanguageConfig, ReviewPolicy, WordAnnotation } from '../types';
+import { normalizeLibraryLayout, normalizeViewPreferences } from './preferences.ts';
+import { normalizeAtmosphereSettings } from './atmosphere.ts';
 import { createDefaultGamification } from './gamification.ts';
+import { foldForLookup, isForbiddenKey } from './fold.ts';
+import { vocabularyKey } from './vocab.ts';
 
 /** The schema version this build writes. Bump when the shape changes. */
-export const CURRENT_SCHEMA_VERSION = 8;
+export const CURRENT_SCHEMA_VERSION = 11;
+
+const REVIEW_POLICIES: readonly ReviewPolicy[] = ['parents-only', 'forms-only', 'both'];
+
+/**
+ * Normalize v11 review settings (BRK-04): strip the legacy global
+ * `hideParentWords`, preserve every valid existing per-language policy,
+ * and fill each configured + vocabulary language from the legacy mapping
+ * (`hideParentWords === true` → 'forms-only', otherwise 'both'). One rule
+ * shared by the v10→v11 migration, AppContext normalization and backup
+ * import, so a v10 backup can never lose its meaning on the way in.
+ * Never mutates the caller's settings object.
+ */
+export function normalizeReviewSettings(
+  settings: (Partial<AppSettings> & { hideParentWords?: unknown }) | undefined | null,
+  languages: (LanguageConfig | string)[] | undefined | null,
+  vocabularyLanguages: Iterable<string> | undefined | null,
+): AppSettings {
+  const source = (settings && typeof settings === 'object' ? settings : {}) as Record<string, unknown>;
+  const legacyFormsOnly = source.hideParentWords === true;
+  const policies: Record<string, ReviewPolicy> = {};
+
+  const existing = source.reviewPolicyByLanguage;
+  if (existing && typeof existing === 'object' && !Array.isArray(existing)) {
+    for (const [language, value] of Object.entries(existing as Record<string, unknown>)) {
+      if (!language || isForbiddenKey(language)) continue;
+      if (typeof value === 'string' && (REVIEW_POLICIES as readonly string[]).includes(value)) {
+        policies[language] = value as ReviewPolicy;
+      }
+    }
+  }
+
+  const languageIds: string[] = [];
+  const addLanguage = (id: unknown) => {
+    if (typeof id === 'string' && id.length > 0 && !isForbiddenKey(id) && !languageIds.includes(id)) {
+      languageIds.push(id);
+    }
+  };
+  for (const language of languages ?? []) addLanguage(typeof language === 'string' ? language : language?.id);
+  for (const language of vocabularyLanguages ?? []) addLanguage(language);
+
+  for (const language of languageIds) {
+    if (!policies[language]) policies[language] = legacyFormsOnly ? 'forms-only' : 'both';
+  }
+
+  // Rebuild in source key order (reviewPolicyByLanguage keeps its slot when
+  // present, appends when absent) so migrateState stays stringify-idempotent.
+  const rest: Record<string, unknown> = {};
+  let insertedPolicy = false;
+  for (const [key, value] of Object.entries(source)) {
+    if (key === 'hideParentWords') continue;
+    // F-2 (A-G13/C-G09): never let an attacker-supplied own `__proto__`
+    // (or constructor/prototype) hit the plain-object assignment below and
+    // swap the normalized settings prototype.
+    if (isForbiddenKey(key)) continue;
+    if (key === 'reviewPolicyByLanguage') {
+      rest.reviewPolicyByLanguage = policies;
+      insertedPolicy = true;
+      continue;
+    }
+    rest[key] = value;
+  }
+  if (!insertedPolicy) rest.reviewPolicyByLanguage = policies;
+  return rest as unknown as AppSettings;
+}
+
+const vocabularyLanguagesOf = (vocabulary: AppState['vocabulary'] | undefined | null): string[] => {
+  if (!vocabulary || typeof vocabulary !== 'object') return [];
+  const languages = new Set<string>();
+  for (const entry of Object.values(vocabulary)) {
+    if (entry && typeof entry.language === 'string' && entry.language.length > 0) {
+      languages.add(entry.language);
+    }
+  }
+  return [...languages].sort();
+};
+
+/**
+ * v10 → v11 parent-link derivation: resolve legacy `parentWord` labels to
+ * authoritative same-language `parentId`s in sorted-key order, breaking
+ * any legacy cycle deterministically (the rejected entry keeps its
+ * parentWord as a plain label). Entries, statuses and SRS are never
+ * deleted or rewritten.
+ */
+const deriveVocabularyParentIds = (
+  vocabulary: AppState['vocabulary'],
+): AppState['vocabulary'] => {
+  if (!vocabulary || typeof vocabulary !== 'object') return vocabulary;
+  const keys = Object.keys(vocabulary).sort();
+  const idLanguage = new Map<string, string>();
+  for (const key of keys) {
+    const entry = vocabulary[key] as WordAnnotation | undefined;
+    if (entry && typeof entry.id === 'string' && entry.id && typeof entry.language === 'string') {
+      const mapKey = `${entry.id}\u0000${entry.language}`;
+      if (!idLanguage.has(mapKey)) idLanguage.set(mapKey, key);
+    }
+  }
+
+  const accepted = new Map<string, string>();
+  const createsCycle = (childKey: string, candidateKey: string): boolean => {
+    const seen = new Set<string>([childKey]);
+    let current: string | undefined = candidateKey;
+    let steps = 0;
+    while (current !== undefined) {
+      if (current === childKey) return true;
+      if (seen.has(current)) return false;
+      seen.add(current);
+      if (++steps > 32) return true;
+      current = accepted.get(current);
+    }
+    return false;
+  };
+
+  const findFoldCandidate = (parentWord: string, language: string, selfKey: string) => {
+    const folded = foldForLookup(parentWord, language);
+    for (const key of keys) {
+      if (key === selfKey) continue;
+      const entry = vocabulary[key] as WordAnnotation | undefined;
+      if (entry && entry.language === language && typeof entry.word === 'string'
+        && foldForLookup(entry.word, language) === folded) {
+        return { key, entry };
+      }
+    }
+    return undefined;
+  };
+
+  const result: AppState['vocabulary'] = { ...vocabulary };
+  for (const key of keys) {
+    const entry = vocabulary[key] as WordAnnotation | undefined;
+    if (!entry || typeof entry !== 'object') continue;
+
+    if (typeof entry.parentId === 'string' && entry.parentId.length > 0) {
+      const candidateKey = idLanguage.get(`${entry.parentId}\u0000${entry.language}`);
+      const candidate = candidateKey ? (vocabulary[candidateKey] as WordAnnotation | undefined) : undefined;
+      if (
+        candidateKey && candidate && candidate.language === entry.language
+        && typeof candidate.id === 'string' && candidate.id
+        && candidateKey !== key && !createsCycle(key, candidateKey)
+      ) {
+        accepted.set(key, candidateKey);
+        result[key] = { ...entry, parentId: candidate.id, parentWord: candidate.word };
+      } else {
+        // Dangling/self/cyclic/cross-language id: break the link, keep the label.
+        result[key] = { ...entry, parentId: undefined };
+      }
+      continue;
+    }
+
+    const parentWord = typeof entry.parentWord === 'string' ? entry.parentWord.trim() : '';
+    if (!parentWord || isForbiddenKey(parentWord)) continue;
+    const exactKey = vocabularyKey(parentWord, entry.language);
+    let candidateKey: string | undefined;
+    let candidate = Object.prototype.hasOwnProperty.call(vocabulary, exactKey)
+      ? (vocabulary[exactKey] as WordAnnotation | undefined)
+      : undefined;
+    if (candidate && candidate.language === entry.language) {
+      candidateKey = exactKey;
+    } else {
+      const folded = findFoldCandidate(parentWord, entry.language, key);
+      candidate = folded?.entry;
+      candidateKey = folded?.key;
+    }
+    if (
+      candidateKey && candidate && candidate.language === entry.language
+      && typeof candidate.id === 'string' && candidate.id
+      && candidateKey !== key && !createsCycle(key, candidateKey)
+    ) {
+      accepted.set(key, candidateKey);
+      result[key] = { ...entry, parentId: candidate.id, parentWord: candidate.word };
+    }
+    // Unresolvable or cyclic legacy label: entry kept exactly as-is.
+  }
+  return result;
+};
 
 export const DEFAULT_AI_SETTINGS: AiSettings = {
   enabled: false,
@@ -120,6 +296,37 @@ const MIGRATIONS: Record<number, StateMigration> = {
       ai: normalizeAiSettings(state.settings.ai, state.settings.homeLanguage),
     },
   }),
+  // v9: Library layout memory. Older states have no choice yet — the bookshelf
+  // grid is the default every install starts from; an existing 'list' choice
+  // (written by a build ahead of this migration) is preserved.
+  9: state => ({
+    ...state,
+    settings: {
+      ...state.settings,
+      libraryLayout: normalizeLibraryLayout(state.settings.libraryLayout),
+    },
+  }),
+  // v10: homepage Reading Atmosphere. Older states have no choice yet — the
+  // 'match' default applies; an unsafe custom image (remote/SVG/oversized,
+  // e.g. from a hand-edited blob) is dropped to null by the normalizer.
+  10: state => ({
+    ...state,
+    settings: {
+      ...state.settings,
+      atmosphere: normalizeAtmosphereSettings(state.settings.atmosphere),
+    },
+  }),
+  // v11: per-language review policies replace the global hideParentWords
+  // switch (hide=true → 'forms-only', false/missing → 'both' for every
+  // configured + vocabulary language); legacy parentWord links gain an
+  // authoritative parentId with cycles broken deterministically. No entry,
+  // status or SRS field is deleted or rewritten.
+  11: state => ({
+    ...state,
+    settings: normalizeReviewSettings(state.settings, state.languages, vocabularyLanguagesOf(state.vocabulary)),
+    vocabulary: deriveVocabularyParentIds(state.vocabulary),
+    preferences: normalizeViewPreferences(state.preferences, state.languages),
+  }),
 };
 
 /**
@@ -182,16 +389,29 @@ export function migrateState(raw: unknown): AppState | null {
   // Per-screen filters are normalized on EVERY path, not just the v2 → v3 step:
   // a current-version blob that lost them (hand-edited backup, partial restore)
   // must still come back with valid 'all' defaults rather than undefined.
+  const reviewSettings = normalizeReviewSettings(
+    migrated.settings,
+    migrated.languages,
+    vocabularyLanguagesOf(migrated.vocabulary),
+  );
   return {
     ...migrated,
     schemaVersion: CURRENT_SCHEMA_VERSION,
-    preferences: normalizeViewPreferences(migrated.preferences),
+    preferences: normalizeViewPreferences(migrated.preferences, migrated.languages),
     settings: {
-      ...migrated.settings,
-      uiLocale: migrated.settings.uiLocale ?? 'en',
+      ...reviewSettings,
+      // Same every-path repair as preferences: a current-version blob that
+      // lost the layout (hand-edited backup, partial restore) regains the
+      // bookshelf default instead of rendering an unknown layout.
+      libraryLayout: normalizeLibraryLayout(reviewSettings.libraryLayout),
+      // Same every-path repair: a current-version blob that lost (or carries
+      // an unsafe) atmosphere regains the safe 'match' default instead of
+      // rendering a remote/SVG custom background.
+      atmosphere: normalizeAtmosphereSettings(reviewSettings.atmosphere),
+      uiLocale: reviewSettings.uiLocale ?? 'en',
       // Also repairs current-version blobs that lost the field (hand-edited backup,
       // partial restore): the user's home language is the honest default.
-      ai: normalizeAiSettings(migrated.settings.ai, migrated.settings.homeLanguage),
+      ai: normalizeAiSettings(reviewSettings.ai, reviewSettings.homeLanguage),
     },
   };
 }

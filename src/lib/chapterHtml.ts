@@ -1,6 +1,59 @@
-/** Escape text for embedding in an HTML string (attribute values too). */
+// Explicit .ts extension: the Node smoke tests load this lib directly
+// (scripts/test-chapter.mjs), where extensionless ESM imports do not resolve.
+import { wordTokenPattern } from './search.ts';
+
+/** Escape text for embedding in an HTML string (attribute values too).
+    All five breakout characters are escaped (Gate A-G01) so a crafted token
+    can never close its attribute, span, or tag. */
 const esc = (s: string): string =>
-  s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
+/**
+ * True when the chapter's first real text sits inside a non-empty heading
+ * (h1–h6) — i.e. the chapter already opens with its title in the flow.
+ * Leading empty markup and whitespace are skipped; a heading later in the
+ * chapter does not count.
+ */
+export const hasLeadingHeading = (html: string): boolean => {
+  if (!html) return false;
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  const firstText = (node: Node): Text | null => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      return /\S/.test(node.textContent ?? '') ? (node as Text) : null;
+    }
+    if (node.nodeType === Node.ELEMENT_NODE) {
+      const tag = (node as Element).tagName;
+      if (tag === 'SCRIPT' || tag === 'STYLE') return null;
+    }
+    for (const child of Array.from(node.childNodes)) {
+      const found = firstText(child);
+      if (found) return found;
+    }
+    return null;
+  };
+  const text = doc.body ? firstText(doc.body) : null;
+  if (!text?.parentElement) return false;
+  const heading = text.parentElement.closest('h1, h2, h3, h4, h5, h6');
+  return !!heading && !!heading.textContent?.trim();
+};
+
+/**
+ * Prepend the chapter title as a flow heading when the chapter HTML has no
+ * leading heading. The injected heading is marked `data-injected-heading` so
+ * the word wrapper leaves it unwrapped (no `data-word` spans inside it) and
+ * the reading-anchor offsets skip its text — the title shows once at the
+ * chapter start without shifting search indices or resume anchors.
+ */
+export const injectChapterTitle = (html: string, title: string): string => {
+  const trimmed = title.trim();
+  if (!trimmed || hasLeadingHeading(html)) return html;
+  return `<h2 data-injected-heading="true">${esc(trimmed)}</h2>${html}`;
+};
 
 /**
  * Plain text of ONE chapter, used as AI context (word translation, chat
@@ -31,17 +84,24 @@ export const chapterPlainText = (html: string): string => {
  * of DOM calls to a handful of innerHTML parses. This was a visible load
  * freeze on big books.
  */
-export const wrapWordsInHtml = (html: string): string => {
+export const wrapWordsInHtml = (
+  html: string,
+  options?: { joinZwnj?: boolean },
+): string => {
   const doc = new DOMParser().parseFromString(html, 'text/html');
   const wrapText = (text: string): string => {
     if (!text) return '';
     let out = '';
-    const regex = /([\p{L}\p{M}]+)|([^\p{L}\p{M}]+)/gu;
+    const regex = new RegExp(
+      `(${wordTokenPattern(options?.joinZwnj ?? false)})|([^\\p{L}\\p{M}]+)`,
+      'gu',
+    );
     let m: RegExpExecArray | null;
     while ((m = regex.exec(text))) {
       if (m[1]) {
-        // Words are letters/marks only — safe to embed unescaped.
-        out += `<span class="reader-word" data-word="${m[1].toLowerCase()}" data-display="${m[1]}">${m[1]}</span>`;
+        // Words are letters/marks only, but escape anyway (Gate A-G01): the
+        // attribute values and text can never break out of the span.
+        out += `<span class="reader-word" data-word="${esc(m[1].toLowerCase())}" data-display="${esc(m[1])}">${esc(m[1])}</span>`;
       } else {
         out += esc(m[2]);
       }
@@ -60,6 +120,8 @@ export const wrapWordsInHtml = (html: string): string => {
     } else if (node.nodeType === Node.ELEMENT_NODE) {
       const tag = (node as Element).tagName.toUpperCase();
       if (tag === 'SCRIPT' || tag === 'STYLE') return;
+      // Injected chapter-title heading: stays plain text (see injectChapterTitle).
+      if ((node as Element).getAttribute('data-injected-heading')) return;
       for (const child of Array.from(node.childNodes)) walk(child);
     }
   };
